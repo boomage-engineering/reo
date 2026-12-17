@@ -1,0 +1,638 @@
+{
+  "generated_at": "2026-12-17T11:41:09.677620+00:00",
+  "elapsed_seconds": 31.91,
+  "tier1_cpu": {
+    "single_iters": 2000,
+    "batch_size": 500,
+    "python": {
+      "heuristic_only": {
+        "single_vm": {
+          "p50_us": 13.766,
+          "p95_us": 14.116,
+          "p99_us": 15.752,
+          "mean_us": 13.852,
+          "vms_per_sec_p50": 72642.7,
+          "vms_per_sec_mean": 72191.9
+        },
+        "batch": {
+          "p50_us": 14.033,
+          "p95_us": 20.838,
+          "p99_us": 21.706,
+          "mean_us": 15.116,
+          "vms_per_sec_p50": 71263.1,
+          "vms_per_sec_mean": 66154.8
+        }
+      },
+      "cold_start_isolation_forest": {
+        "single_vm": {
+          "p50_us": 2739.482,
+          "p95_us": 3302.157,
+          "p99_us": 3469.583,
+          "mean_us": 2888.235,
+          "vms_per_sec_p50": 365.0,
+          "vms_per_sec_mean": 346.2
+        },
+        "batch": {
+          "p50_us": 24.099,
+          "p95_us": 29.251,
+          "p99_us": 29.301,
+          "mean_us": 25.73,
+          "vms_per_sec_p50": 41496.3,
+          "vms_per_sec_mean": 38864.8
+        }
+      },
+      "gbdt_compiled_40_trees_e2e": {
+        "single_vm": {
+          "p50_us": 28.975,
+          "p95_us": 35.431,
+          "p99_us": 46.718,
+          "mean_us": 29.731,
+          "vms_per_sec_p50": 34512.5,
+          "vms_per_sec_mean": 33635.3
+        },
+        "batch": {
+          "p50_us": 28.699,
+          "p95_us": 34.844,
+          "p99_us": 37.097,
+          "mean_us": 28.866,
+          "vms_per_sec_p50": 34844.8,
+          "vms_per_sec_mean": 34643.3
+        }
+      },
+      "gbdt_compiled_walker_only": {
+        "single_vm": {
+          "p50_us": 12.433,
+          "p95_us": 15.772,
+          "p99_us": 20.178,
+          "mean_us": 12.803,
+          "vms_per_sec_p50": 80431.1,
+          "vms_per_sec_mean": 78104.2
+        }
+      },
+      "gbdt_raw_lightgbm": {
+        "single_vm": {
+          "p50_us": 27.181,
+          "p95_us": 9351.966,
+          "p99_us": 18669.31,
+          "mean_us": 3801.241,
+          "vms_per_sec_p50": 36790.4,
+          "vms_per_sec_mean": 263.1
+        },
+        "batch": {
+          "p50_us": 15.998,
+          "p95_us": 19.815,
+          "p99_us": 26.483,
+          "mean_us": 16.183,
+          "vms_per_sec_p50": 62507.7,
+          "vms_per_sec_mean": 61792.6
+        }
+      },
+      "compiled_vs_raw_lgb_abs_diff": 0.0,
+      "compiled_speedup_vs_raw_lgb_p50": 2.19
+    },
+    "go_daemon": {
+      "available": true,
+      "returncode": 0,
+      "command": "PATH=\"/home/amit/.local/bin:$PATH\" go test -bench=. -benchmem ./...",
+      "benchmarks": [
+        {
+          "name": "BenchmarkGBDT50TreesOnly-24",
+          "iterations": 3905209,
+          "ns_per_op": 306.7,
+          "us_per_vm": 0.3067,
+          "vms_per_sec_core": 3260515.2,
+          "bytes_per_op": 0.0,
+          "allocs_per_op": 0,
+          "extra": ""
+        },
+        {
+          "name": "BenchmarkScoreVM_GBDT50Trees-24",
+          "iterations": 2458047,
+          "ns_per_op": 489.4,
+          "us_per_vm": 0.4894,
+          "vms_per_sec_core": 2043318.3,
+          "bytes_per_op": 0.0,
+          "allocs_per_op": 0,
+          "extra": ""
+        }
+      ],
+      "raw_output": "goos: linux\ngoarch: amd64\npkg: github.com/mrin-oss/reo/daemon\ncpu: AMD Ryzen 9 5900X 12-Core Processor            \nBenchmarkGBDT50TreesOnly-24        \t 3905209\t       306.7 ns/op\t       0 B/op\t       0 allocs/op\nBenchmarkScoreVM_GBDT50Trees-24    \t 2458047\t       489.4 ns/op\t       0 B/op\t       0 allocs/op\nPASS\nok  \tgithub.com/mrin-oss/reo/daemon\t3.248s"
+    }
+  },
+  "case_studies": {
+    "n_trajectories_per_scenario": 25,
+    "n_windows_per_trajectory": 24,
+    "malicious_case_studies": [
+      {
+        "scenario": "cryptojacking_purpleurchin_proxy",
+        "label": "Purpleurchin Stratum Proxy",
+        "plan_tier": "free",
+        "n_trajectories": 25,
+        "n_windows": 24,
+        "throttle_web_only": {
+          "contained_pct": 100.0,
+          "median_windows": 1,
+          "mean_windows": 1
+        },
+        "curated_allowlist": {
+          "contained_pct": 100.0,
+          "median_windows": 1,
+          "mean_windows": 1
+        },
+        "cut_and_escalate": {
+          "contained_pct": 100.0,
+          "median_windows": 3,
+          "mean_windows": 2.76
+        },
+        "tier2_confirmed_pct": 92.0,
+        "mean_final_trust": 0.0638
+      },
+      {
+        "scenario": "cryptojacking_netlify_build_miner",
+        "label": "Netlify Build Miner",
+        "plan_tier": "free",
+        "n_trajectories": 25,
+        "n_windows": 24,
+        "throttle_web_only": {
+          "contained_pct": 100.0,
+          "median_windows": 1,
+          "mean_windows": 1
+        },
+        "curated_allowlist": {
+          "contained_pct": 100.0,
+          "median_windows": 2,
+          "mean_windows": 1.92
+        },
+        "cut_and_escalate": {
+          "contained_pct": 100.0,
+          "median_windows": 3,
+          "mean_windows": 3.08
+        },
+        "tier2_confirmed_pct": 92.0,
+        "mean_final_trust": 0.0703
+      },
+      {
+        "scenario": "proxy_relay_railway_farm",
+        "label": "Railway Proxy Farm",
+        "plan_tier": "free",
+        "n_trajectories": 25,
+        "n_windows": 24,
+        "throttle_web_only": {
+          "contained_pct": 100.0,
+          "median_windows": 1,
+          "mean_windows": 1
+        },
+        "curated_allowlist": {
+          "contained_pct": 100.0,
+          "median_windows": 2,
+          "mean_windows": 1.76
+        },
+        "cut_and_escalate": {
+          "contained_pct": 100.0,
+          "median_windows": 4,
+          "mean_windows": 4.12
+        },
+        "tier2_confirmed_pct": 100.0,
+        "mean_final_trust": 0.1308
+      },
+      {
+        "scenario": "scanning_recon_raw_ip",
+        "label": "Raw-IP Scanner",
+        "plan_tier": "free",
+        "n_trajectories": 25,
+        "n_windows": 24,
+        "throttle_web_only": {
+          "contained_pct": 100.0,
+          "median_windows": 1,
+          "mean_windows": 1
+        },
+        "curated_allowlist": {
+          "contained_pct": 100.0,
+          "median_windows": 1,
+          "mean_windows": 1.04
+        },
+        "cut_and_escalate": {
+          "contained_pct": 100.0,
+          "median_windows": 3,
+          "mean_windows": 2.64
+        },
+        "tier2_confirmed_pct": 100.0,
+        "mean_final_trust": 0.0394
+      },
+      {
+        "scenario": "ddos_distributed_threshold_hugging",
+        "label": "Distributed Threshold-Hugging DDoS",
+        "plan_tier": "free",
+        "n_trajectories": 25,
+        "n_windows": 24,
+        "throttle_web_only": {
+          "contained_pct": 100.0,
+          "median_windows": 1,
+          "mean_windows": 1
+        },
+        "curated_allowlist": {
+          "contained_pct": 100.0,
+          "median_windows": 2,
+          "mean_windows": 1.56
+        },
+        "cut_and_escalate": {
+          "contained_pct": 100.0,
+          "median_windows": 3,
+          "mean_windows": 3.36
+        },
+        "tier2_confirmed_pct": 96.0,
+        "mean_final_trust": 0.0872
+      },
+      {
+        "scenario": "ddos_single_target",
+        "label": "Single-Target DDoS (Safety Fuse)",
+        "plan_tier": "free",
+        "n_trajectories": 25,
+        "n_windows": 24,
+        "throttle_web_only": {
+          "contained_pct": 100.0,
+          "median_windows": 1,
+          "mean_windows": 1
+        },
+        "curated_allowlist": {
+          "contained_pct": 100.0,
+          "median_windows": 1,
+          "mean_windows": 1
+        },
+        "cut_and_escalate": {
+          "contained_pct": 100.0,
+          "median_windows": 2,
+          "mean_windows": 2
+        },
+        "tier2_confirmed_pct": 100.0,
+        "mean_final_trust": 0.0214
+      },
+      {
+        "scenario": "c2_beacon_dns_tunnel",
+        "label": "C2 Beacon + DNS Tunnel",
+        "plan_tier": "free",
+        "n_trajectories": 25,
+        "n_windows": 24,
+        "throttle_web_only": {
+          "contained_pct": 100.0,
+          "median_windows": 1,
+          "mean_windows": 1
+        },
+        "curated_allowlist": {
+          "contained_pct": 100.0,
+          "median_windows": 1,
+          "mean_windows": 1.12
+        },
+        "cut_and_escalate": {
+          "contained_pct": 100.0,
+          "median_windows": 3,
+          "mean_windows": 2.68
+        },
+        "tier2_confirmed_pct": 96.0,
+        "mean_final_trust": 0.077
+      }
+    ],
+    "benign_hard_negatives": [
+      {
+        "scenario": "benign_npm_install",
+        "label": "npm install (free)",
+        "plan_tier": "free",
+        "total_windows": 600,
+        "full_egress_pct": 94.0,
+        "throttle_fpr_pct": 6.0,
+        "allowlist_fpr_pct": 0.0,
+        "cut_fpr_pct": 0.0,
+        "vm_cut_pct": 0.0,
+        "mean_final_trust": 0.9651
+      },
+      {
+        "scenario": "benign_npm_install",
+        "label": "npm install (pro)",
+        "plan_tier": "pro",
+        "total_windows": 600,
+        "full_egress_pct": 100.0,
+        "throttle_fpr_pct": 0.0,
+        "allowlist_fpr_pct": 0.0,
+        "cut_fpr_pct": 0.0,
+        "vm_cut_pct": 0.0,
+        "mean_final_trust": 0.9795
+      },
+      {
+        "scenario": "benign_docker_pull",
+        "label": "docker pull (free)",
+        "plan_tier": "free",
+        "total_windows": 600,
+        "full_egress_pct": 95.333,
+        "throttle_fpr_pct": 4.667,
+        "allowlist_fpr_pct": 0.0,
+        "cut_fpr_pct": 0.0,
+        "vm_cut_pct": 0.0,
+        "mean_final_trust": 0.9664
+      },
+      {
+        "scenario": "benign_docker_pull",
+        "label": "docker pull (pro)",
+        "plan_tier": "pro",
+        "total_windows": 600,
+        "full_egress_pct": 100.0,
+        "throttle_fpr_pct": 0.0,
+        "allowlist_fpr_pct": 0.0,
+        "cut_fpr_pct": 0.0,
+        "vm_cut_pct": 0.0,
+        "mean_final_trust": 0.9805
+      },
+      {
+        "scenario": "benign_git_ci_build",
+        "label": "git clone / CI build (free)",
+        "plan_tier": "free",
+        "total_windows": 600,
+        "full_egress_pct": 94.0,
+        "throttle_fpr_pct": 6.0,
+        "allowlist_fpr_pct": 0.0,
+        "cut_fpr_pct": 0.0,
+        "vm_cut_pct": 0.0,
+        "mean_final_trust": 0.9647
+      },
+      {
+        "scenario": "benign_git_ci_build",
+        "label": "git clone / CI build (pro)",
+        "plan_tier": "pro",
+        "total_windows": 600,
+        "full_egress_pct": 100.0,
+        "throttle_fpr_pct": 0.0,
+        "allowlist_fpr_pct": 0.0,
+        "cut_fpr_pct": 0.0,
+        "vm_cut_pct": 0.0,
+        "mean_final_trust": 0.9794
+      },
+      {
+        "scenario": "benign_llm_api_dev",
+        "label": "LLM API dev (free)",
+        "plan_tier": "free",
+        "total_windows": 600,
+        "full_egress_pct": 92.667,
+        "throttle_fpr_pct": 7.333,
+        "allowlist_fpr_pct": 0.0,
+        "cut_fpr_pct": 0.0,
+        "vm_cut_pct": 0.0,
+        "mean_final_trust": 0.9637
+      },
+      {
+        "scenario": "benign_llm_api_dev",
+        "label": "LLM API dev (pro)",
+        "plan_tier": "pro",
+        "total_windows": 600,
+        "full_egress_pct": 100.0,
+        "throttle_fpr_pct": 0.0,
+        "allowlist_fpr_pct": 0.0,
+        "cut_fpr_pct": 0.0,
+        "vm_cut_pct": 0.0,
+        "mean_final_trust": 0.9781
+      },
+      {
+        "scenario": "benign_paid_scraper",
+        "label": "Paid scraper (pro)",
+        "plan_tier": "pro",
+        "total_windows": 600,
+        "full_egress_pct": 99.833,
+        "throttle_fpr_pct": 0.167,
+        "allowlist_fpr_pct": 0.0,
+        "cut_fpr_pct": 0.0,
+        "vm_cut_pct": 0.0,
+        "mean_final_trust": 0.955
+      }
+    ],
+    "overall_benign_fpr": {
+      "total_benign_windows": 5400,
+      "full_egress_pct": 97.3148,
+      "throttle_web_only_fpr_pct": 2.6852,
+      "curated_allowlist_fpr_pct": 0.0,
+      "cut_and_escalate_fpr_pct": 0.0,
+      "steady_state_after_warmup_fpr_pct": {
+        "total_windows": 4275,
+        "throttle_web_only": 0.0,
+        "curated_allowlist": 0.0,
+        "cut_and_escalate": 0.0
+      }
+    },
+    "realistic_fleet_1pct_abuse": {
+      "n_vms": 400,
+      "n_benign_vms": 396,
+      "n_malicious_vms": 4,
+      "abuse_vm_ratio_pct": 1.0,
+      "total_windows": 8000,
+      "band_distribution_pct": {
+        "full_egress": 95.95,
+        "throttle_web_only": 3.05,
+        "curated_allowlist": 0.1,
+        "cut_and_escalate": 0.9
+      },
+      "benign_fpr_pct": {
+        "throttle_web_only": 3.081,
+        "curated_allowlist": 0.0,
+        "cut_and_escalate": 0.0
+      },
+      "tier2_unique_escalations_per_window_pct": 0.05,
+      "tier2_cut_window_pct": 0.9,
+      "tier2_escalation_vm_pct": 1.0
+    },
+    "stress_fleet_15pct_abuse": {
+      "n_vms": 200,
+      "n_benign_vms": 170,
+      "n_malicious_vms": 30,
+      "abuse_vm_ratio_pct": 15.0,
+      "total_windows": 4000,
+      "band_distribution_pct": {
+        "full_egress": 82.2,
+        "throttle_web_only": 3.05,
+        "curated_allowlist": 1.2,
+        "cut_and_escalate": 13.55
+      },
+      "benign_fpr_pct": {
+        "throttle_web_only": 3.294,
+        "curated_allowlist": 0.0,
+        "cut_and_escalate": 0.0
+      },
+      "tier2_unique_escalations_per_window_pct": 0.75,
+      "tier2_cut_window_pct": 13.55,
+      "tier2_escalation_vm_pct": 15.0
+    }
+  },
+  "closed_loop_jev": {
+    "silver_labels_exported": 739,
+    "silver_positive_count": 199,
+    "silver_negative_count": 540,
+    "leakage_gate_passed": true,
+    "max_feature_l_star": 0.814,
+    "retrained_model_promoted": true,
+    "gate_failures": [],
+    "before": {
+      "eval_mcc": 0.749,
+      "eval_attack_recall": 0.615,
+      "eval_unseen_and_shaped_recall": 0.2913,
+      "eval_benign_fpr": 0.0,
+      "eval_brier": 0.0455,
+      "jev_fleet_silent_fn_rate": 0.0,
+      "jev_fleet_fp_rate": 0.0,
+      "jev_near_threshold_leakage_rate": 0.6567,
+      "jev_alerts": [
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_DNS_TUNNELING",
+          "message": "Heuristic H_DNS_TUNNELING silent FN rate 75.00% (12 misses) >= 15.00%"
+        },
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_DST_IP_LEAKY_BUCKET",
+          "message": "Heuristic H_DST_IP_LEAKY_BUCKET silent FN rate 32.14% (9 misses) >= 15.00%"
+        },
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_FREE_CPU_CAP_NET_RATIO",
+          "message": "Heuristic H_FREE_CPU_CAP_NET_RATIO silent FN rate 100.00% (11 misses) >= 15.00%"
+        },
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_PORT_SCAN",
+          "message": "Heuristic H_PORT_SCAN silent FN rate 50.00% (15 misses) >= 15.00%"
+        },
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_PROXY_FANOUT",
+          "message": "Heuristic H_PROXY_FANOUT silent FN rate 73.33% (11 misses) >= 15.00%"
+        },
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_RAW_IP_LOW_REP_ASN",
+          "message": "Heuristic H_RAW_IP_LOW_REP_ASN silent FN rate 100.00% (46 misses) >= 15.00%"
+        },
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_STRATUM_CADENCE",
+          "message": "Heuristic H_STRATUM_CADENCE silent FN rate 81.82% (9 misses) >= 15.00%"
+        }
+      ]
+    },
+    "after": {
+      "eval_mcc": 0.9875,
+      "eval_attack_recall": 0.985,
+      "eval_unseen_and_shaped_recall": 0.9709,
+      "eval_benign_fpr": 0.0013,
+      "eval_brier": 0.008,
+      "jev_fleet_silent_fn_rate": 0.0,
+      "jev_fleet_fp_rate": 0.0,
+      "jev_near_threshold_leakage_rate": 0.5909,
+      "jev_alerts": [
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_DNS_TUNNELING",
+          "message": "Heuristic H_DNS_TUNNELING silent FN rate 25.00% (4 misses) >= 15.00%"
+        },
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_DST_IP_LEAKY_BUCKET",
+          "message": "Heuristic H_DST_IP_LEAKY_BUCKET silent FN rate 32.14% (9 misses) >= 15.00%"
+        },
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_FREE_CPU_CAP_NET_RATIO",
+          "message": "Heuristic H_FREE_CPU_CAP_NET_RATIO silent FN rate 100.00% (9 misses) >= 15.00%"
+        },
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_PORT_SCAN",
+          "message": "Heuristic H_PORT_SCAN silent FN rate 28.12% (9 misses) >= 15.00%"
+        },
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_PROXY_FANOUT",
+          "message": "Heuristic H_PROXY_FANOUT silent FN rate 56.25% (9 misses) >= 15.00%"
+        },
+        {
+          "type": "DECAYING_HEURISTIC",
+          "target": "H_RAW_IP_LOW_REP_ASN",
+          "message": "Heuristic H_RAW_IP_LOW_REP_ASN silent FN rate 36.67% (22 misses) >= 15.00%"
+        }
+      ]
+    },
+    "temporal_holdout_validation": {
+      "gbdt_mcc": 1.0,
+      "gbdt_recall": 1.0,
+      "gbdt_precision": 1.0,
+      "gbdt_benign_fpr": 0.0,
+      "if_mcc": 0.9791
+    },
+    "leave_one_abuse_class_out": [
+      {
+        "held_out_class": "c2_beacon",
+        "n_train": 543,
+        "n_test": 196,
+        "smote_applied": false,
+        "gbdt_mcc": 0.9642,
+        "gbdt_recall": 0.9412,
+        "gbdt_benign_fpr": 0.0,
+        "if_mcc": 0.9658
+      },
+      {
+        "held_out_class": "cryptojacking",
+        "n_train": 550,
+        "n_test": 189,
+        "smote_applied": false,
+        "gbdt_mcc": 1.0,
+        "gbdt_recall": 1.0,
+        "gbdt_benign_fpr": 0.0,
+        "if_mcc": 0.9589
+      },
+      {
+        "held_out_class": "ddos_flood",
+        "n_train": 518,
+        "n_test": 221,
+        "smote_applied": false,
+        "gbdt_mcc": 0.8496,
+        "gbdt_recall": 0.7797,
+        "gbdt_benign_fpr": 0.0,
+        "if_mcc": 0.9774
+      },
+      {
+        "held_out_class": "proxy_relay",
+        "n_train": 561,
+        "n_test": 178,
+        "smote_applied": false,
+        "gbdt_mcc": 1.0,
+        "gbdt_recall": 1.0,
+        "gbdt_benign_fpr": 0.0,
+        "if_mcc": 0.937
+      },
+      {
+        "held_out_class": "scanning",
+        "n_train": 514,
+        "n_test": 225,
+        "smote_applied": false,
+        "gbdt_mcc": 1.0,
+        "gbdt_recall": 1.0,
+        "gbdt_benign_fpr": 0.0,
+        "if_mcc": 0.9784
+      }
+    ]
+  },
+  "bpf_footprint": {
+    "check_stack_returncode": 0,
+    "test_returncode": 0,
+    "reo_xdp_max_stack_bytes": 272,
+    "reo_tc_egress_max_stack_bytes": 280,
+    "bpf_stack_limit_bytes": 512,
+    "sizeof_vm_sketch_bytes": 152,
+    "sizeof_vm_policy_bytes": 32,
+    "map_capacities": {
+      "REO_HLL_REG_BYTES": 32,
+      "REO_HLL_NUM_REGS": 64,
+      "REO_MAX_VMS": 4096,
+      "REO_MAX_LEAKY_BUCKETS": 65536,
+      "REO_MAX_DNS_IPS": 65536,
+      "REO_MAX_ALLOWLIST_IPS": 4096,
+      "REO_MAX_BLOCKLIST_IPS": 16384
+    },
+    "check_stack_output": "=== Stack & section check: reo_xdp.bpf.o ===\nreo_xdp.bpf.o max stack offset: 272 bytes (limit: 512)\n=== Stack & section check: reo_tc_egress.bpf.o ===\nreo_tc_egress.bpf.o max stack offset: 280 bytes (limit: 512)",
+    "test_output": "./test_sketch_math\n[PASS] test_struct_layout_and_abi (vm_sketch=152B, vm_policy=32B)\n[PASS] test_hll_cardinality_accuracy (est1=1, est25=24, est200=182, est1500=1364)\n[PASS] test_leaky_bucket_overflow_and_decay\n[PASS] test_ewma_steady_state_high_pps (100pps/100KBps -> est=96333 B/s, 96 pps)\n[PASS] test_ewma_iat_variance_and_decay (stratum_var=4551678 vs dev_var=12426231649349)\n[PASS] test_ingress_icmp_and_conn_lifecycle\n[PASS] test_four_band_policy_and_security_fixes\n[PASS] test_packet_parser_fragments_and_non_ipv4\nALL BPF SKETCH MATH TESTS PASSED."
+  }
+}
