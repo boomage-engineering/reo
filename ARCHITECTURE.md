@@ -23,61 +23,7 @@ The mistake that makes ML expensive in cloud network security is running inferen
 
 ## 2. System Diagram
 
-```mermaid
-flowchart TB
-    subgraph Guest["Multi-Tenant VM Sandboxes (Untrusted)"]
-        VM1["VM / MicroVM 1"]
-        VM2["VM / MicroVM N"]
-    end
-
-    subgraph Tier0["TIER 0: In-Kernel Feature Sketches — eBPF / Conntrack (bpf/, ns)"]
-        HOOK["Host tap/veth XDP Ingress & tc/cgroup_skb Egress"]
-        SKETCH["Per-VM Feature Sketch Map (O(1) per pkt)\n• Exp-decayed egress/ingress bytes & pkts\n• Tiny HLL / capped set: unique (dst_ip, dst_port)\n• Direct-to-IP ratio (vs. DNS-proxy LRU map)\n• SYN / SYN-ACK / RST failure counters\n• Running IAT mean & variance (EWMA/Welford)\n• Per-(VM, Dst IP) leaky bucket + conn caps"]
-        ENF["Graduated Policy Map (eBPF / nftables)\n• Band 1 (T > 0.7): Full egress\n• Band 2 (0.4 < T <= 0.7): Throttle + 80/443 only + no raw IP\n• Band 3 (0.2 < T <= 0.4): Curated allowlist only\n• Band 4 (T <= 0.2): Cut egress + trigger Tier 2"]
-        HOOK --> SKETCH
-        HOOK --> ENF
-    end
-
-    subgraph Tier1["TIER 1: System 1 Trust Scorer (engine/, ~10 us CPU, 0 GPUs)"]
-        POLL["5–15s Sketch Poller + Cgroup CPU% & Interactive I/O"]
-        HEUR["Baseline & Intent Heuristics (H1..Hk)\n(leaky bucket, free conn cap, raw-IP/ASN, stratum)"]
-        GBDT["Shallow GBDT (30–50 trees) / Isolation Forest\n(Leakage-checked ~15–20 feature vector)"]
-        EMA["Continuous Trust State (EMA)\nT_t = alpha * T_{t-1} + (1 - alpha) * s_t\n(T_0 from account priors: 0.50 free / 0.85 est.)"]
-        POLL --> HEUR --> EMA
-        POLL --> GBDT --> EMA
-        EMA -->|"Update Band Policy"| ENF
-    end
-
-    subgraph Tier2["TIER 2: System 2 Deep Escalation (<1% of VMs)"]
-        DEEP["Triggered only when T_t <= 0.2 or rare anomaly\n• TLS SNI / JA4 + HDBSCAN clustering (2109.03878)\n• DNS query entropy inspection\n• VM process-list snapshot\n• Confirmed cases -> Gold labels for Tier 1"]
-        EMA -->|"T_t <= 0.2"| DEEP
-    end
-
-    subgraph AsyncJev["ASYNC AUDIT & HEURISTIC GRADER (auditor/, Periodic & Out-of-Band)"]
-        SAMP["Periodic Stratified Sampler\n• 40% High-Trust Allowed (T > 0.7 -> silent FN check)\n• 30% Mid-Band / Near-Threshold (0.4–0.7)\n• 20% Restricted / Cut (T <= 0.4 -> FP check)\n• 10% Tier 2 / Novel TLS Clusters"]
-        SAN["Zero-Raw-String Sanitizer (Anti-JPDH, 2610.18612)"]
-        JEV["Jev / Distilled SecJev Auditor\n(Single-pass: p_malicious, abuse_class, confidence)"]
-        GRADE["Heuristic & Model Grader\n(Per-rule FN miss rate, FP rate, MCC drift)"]
-        POLL -.->|"Sampled Sketches"| SAMP
-        EMA -.->|"Trust T_t & Rule Hits"| SAMP
-        DEEP -.->|"Cluster / Deep Context"| SAMP
-        SAMP --> SAN --> JEV --> GRADE
-    end
-
-    subgraph Offline["OFFLINE CALIBRATION & TRAINING (training/)"]
-        LEAK["Leakage Gate L*(f) + Temporal & Unseen-Attack Holdouts\n(2610.20658, Fold-Local SMOTE, MCC/FPR Gates)"]
-        RETRAIN["Retrain Tier 1 GBDT/IF • Tune Heuristics • Distill SecJev"]
-        DEEP -->|"Confirmed Gold Labels"| LEAK
-        GRADE -->|"Audited Silver Labels"| LEAK
-        LEAK --> RETRAIN
-        RETRAIN -.->|"Promote Validated Models & Cutoffs"| GBDT
-        RETRAIN -.->|"Tune Thresholds"| HEUR
-        RETRAIN -.->|"Distilled 0.8B–1.5B Checkpoint"| JEV
-    end
-
-    VM1 --> HOOK
-    VM2 --> HOOK
-```
+![Reo End-to-End System Architecture and Dataflow](adoption-guide/assets/06-system-dataflow-architecture.png)
 
 ---
 

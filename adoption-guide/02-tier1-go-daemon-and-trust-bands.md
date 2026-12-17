@@ -10,24 +10,7 @@ Tier 1 ("System 1") is Reo's real-time trust scoring engine. Every `5–15 s` (d
 
 Instead of brittle binary VM kills (which create huge false-positive blast radius on `npm install` or `docker pull`), Reo maps continuous EMA trust $T_t$ to four graduated enforcement bands defined in [`configs/trust_bands.json`](../configs/trust_bands.json):
 
-```mermaid
-stateDiagram-v2
-    [*] --> FullEgress: "T_0 = 0.85 (Est. Pro)\nT_0 = 0.70 (Verified)"
-    [*] --> ThrottleWebOnly: "T_0 = 0.50 (New Free / Anon)"
-
-    FullEgress: "Band 1: full_egress (T > 0.7)\n512 conns, unlimited bps, safety fuse active"
-    ThrottleWebOnly: "Band 2: throttle_web_only (0.4 < T <= 0.7)\n128 conns, 2 Mbps, TCP 80/443 + UDP 443, no raw IP"
-    CuratedAllowlist: "Band 3: curated_allowlist (0.2 < T <= 0.4)\n64 conns, 1 Mbps, TCP/443 curated allowlist + DNS"
-    CutAndEscalate: "Band 4: cut_and_escalate (T <= 0.2)\n0 conns, drop all egress, trigger Tier 2"
-
-    FullEgress --> ThrottleWebOnly: "T_t <= 0.7 (alpha_down=0.50)"
-    ThrottleWebOnly --> FullEgress: "T_t > 0.7 (alpha_up=0.90)"
-    ThrottleWebOnly --> CuratedAllowlist: "T_t <= 0.4 OR Safety Fuse Clamp (T_t <= 0.40)"
-    FullEgress --> CuratedAllowlist: "Safety Fuse (>=3 overflows or margin <= -0.5)"
-    CuratedAllowlist --> ThrottleWebOnly: "T_t > 0.4"
-    CuratedAllowlist --> CutAndEscalate: "T_t <= 0.2"
-    CutAndEscalate --> CuratedAllowlist: "T_t > 0.2 (slow recovery)"
-```
+![4-Band Graduated Enforcement State Machine](assets/08-trust-band-state-machine.png)
 
 ---
 

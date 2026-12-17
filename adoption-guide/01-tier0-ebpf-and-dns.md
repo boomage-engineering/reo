@@ -105,29 +105,7 @@ Map `ifindex -> vm_id` (`vm_id_to_u32(vm_id)` via canonical SHA-256 lower-32-bit
 
 Over `90%` of benign sandbox traffic resolves domains via DNS to trusted CDNs, package registries, and cloud/LLM APIs before opening TCP/UDP flows. Conversely, scanning, DDoS, C2, and custom Stratum proxies disproportionately hit raw IPs or low-reputation ASNs.
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant VM as Guest VM (vm_id)
-    participant DNS as Reo DNS Proxy (reo/dns_proxy/)
-    participant BPF as vm_dns_resolved_ip_map (LRU 65,536)
-    participant NFT as nftables @reo_dns_resolved
-    participant XDP as Tier 0 XDP / tc Egress
-
-    VM->>DNS: DNS Query (e.g. registry.npmjs.org A)
-    DNS->>DNS: Wire bounds check (<=512B, qd<=4, an<=32)<br/>Entropy & TXT/NULL tunnel check (all labels)
-    DNS->>DNS: Upstream lookup + CNAME chain check<br/>(worst-tier wins; clamp TTL <= 3600s monotonic)
-    DNS-->>VM: DNS Response
-    DNS->>BPF: Upsert (vm_id, dst_ip) -> (expires_ns, asn_tier)
-    DNS->>NFT: Add element (vm_ip . dst_ip) timeout 5m
-    VM->>XDP: TCP/443 SYN to dst_ip
-    XDP->>BPF: O(1) lookup (vm_id, dst_ip) + expiry check
-    alt Found & not expired
-        XDP->>XDP: dns_preceded_conns++ -> PASS (Bands 1-2)
-    else Cache miss (Raw IP)
-        XDP->>XDP: raw_ip_conns++ -> DROP in Band 2+ (REO_DROP_RAW_IP_BAND2)
-    end
-```
+![DNS-to-IP Correlation and Anti-Forgery Pipeline](assets/07-dns-to-ip-correlation.png)
 
 ### 3.1 Key Security Properties of `reo/dns_proxy/`
 
