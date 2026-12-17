@@ -18,7 +18,9 @@ Reo avoids per-packet ML and inline deep learning by combining a **3-tier System
 
 ```text
 reo/
+├── adoption-guide/                  # Illustrated 5-part production adoption & rollout playbook (+ PNG/SVG)
 ├── ARCHITECTURE.md                  # Full Tier 0/1/2 + Async Jev Grader architecture & invariants
+├── VULN_TRACKER.md                  # Live ledger of 37/37 verified vulnerabilities closed across audits
 ├── SWARM_PLAN.md                    # Parallel workstreams, module contracts, and test strategy
 ├── docs/
 │   ├── CONTEXT.md                   # Origin story, baseline heuristics, intent taxonomy & cost thesis
@@ -28,12 +30,15 @@ reo/
 │   └── evaluation-protocol.md       # Leakage score L*(f), holdout splits, and grading KPIs
 ├── schemas/
 │   └── telemetry_window.schema.json # Canonical cross-module sketch, trust-state & audit contract
-├── bpf/                             # Tier 0: CO-RE eBPF feature sketches, leaky buckets, graduated maps
-├── collector/                       # 5–15s eBPF map poller, DNS-proxy/ASN join, cgroup & interactive I/O
-├── engine/                          # Tier 1: Heuristics, shallow GBDT/IF, EMA trust, 4-band controller + Tier 2 HDBSCAN
-├── auditor/                         # Async Jev/SecJev periodic sampler, anti-JPDH sanitizer & heuristic grader
-├── training/                        # Leakage checker L*(f), unseen-attack holdouts, Tier 1 trainer & SecJev distillation
-└── tests/                           # Synthetic VM sandbox traffic, graduated-band & closed-loop grading tests
+├── bpf/                             # Tier 0: CO-RE eBPF sketches (152B), global enforce state (24B), leaky buckets
+├── daemon/                          # Production Go Tier 1 daemon (0.489 us/VM, >2M VMs/s/core, 0 allocs/op)
+├── configs/                         # Curated allowlist, heuristic thresholds, and trust band JSON configs
+├── deploy/                          # Hardened nftables 4-band template and systemd unit
+├── reo/                             # Python runtime: collector, dns_proxy, engine, auditor, training, config, cli
+├── benchmarks/                      # Reproducible latency, case-study containment, and closed-loop reports
+├── examples/
+│   └── showcase.py                  # Runnable end-to-end Tier 0-2, Jev grading & vuln-defense showcase
+└── tests/                           # 187+ unit, adversarial (JPDH/Novo-Morla/leakage), and closed-loop E2E tests
 ```
 
 ## Research Lineage

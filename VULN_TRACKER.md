@@ -37,6 +37,10 @@ Maintained by the Coordinator (`Gemini 4 Neon (XHigh)`) from reports by `vuln-cr
 | **VULN-031** | HIGH | `reo/engine/tier2.py` | HDBSCAN mean-imputation + OOV token dropping mapped sparse/novel TLS flows into `known_benign`; renaming `xmrig` to `node` emitted poisoned `y=0` gold label. | `vuln-critic` (#52) | `VERIFIED_FIXED` | `fb44aec` |
 | **VULN-032** | HIGH | `reo/training/train_tier1.py`, `splits.py`, `leakage.py` | Leakage audit ran on full train+test dataset before split; missing `vm_id` group disjointness; univariate `L*(f)` missed pairwise interaction leaks. | `vuln-critic` (#52) | `VERIFIED_FIXED` | `be4949f` |
 | **VULN-033** | HIGH | `daemon/sketch_abi.go`, `daemon/daemon.go` | Go ABI (`136B/24B`) diverged from updated `bpf/reo_common.h` (`152B` `vm_sketch`, `32B` `vm_policy`, `LRU_PERCPU_HASH` per-CPU sketch merging). | `vuln-critic` (#52) | `VERIFIED_FIXED` | `ec346d0` |
+| **VULN-034** | HIGH | `bpf/reo_bpf_core.h`, `reo_sketch_math.h` | Per-CPU `vm_sketch_map` enforcement split allowed `N×` multi-CPU bypass of conn caps & throttle; cross-CPU SYN/FIN and never-decremented UDP `active_tcp_udp_conns` leaked conn budget. | `vuln-critic` (#73) | `VERIFIED_FIXED` | `fe8a0ba` |
+| **VULN-035** | HIGH | `bpf/reo_bpf_core.h`, `reo_sketch_math.h` | Pre-drop `egress_bytes_ewma` inflation caused permanent Band 2/3 self-throttle lockout when dropped TCP retransmits kept pushing EWMA above limit at 0 B/s actual egress. | `vuln-critic` (#73) | `VERIFIED_FIXED` | `fe8a0ba` |
+| **VULN-036** | MEDIUM | `reo/dns_proxy/correlator.py` | Unbounded `DNSIPCorrelator._vm_stats` dict memory leak under VM churn and `_clamp01(NaN)` pass-through. | `vuln-critic` (#73) | `VERIFIED_FIXED` | `23210c2` |
+| **VULN-037** | MEDIUM | `reo/cli.py` | Unbounded JSONL read, `NaN`/`Infinity` JSON constant acceptance, and missing `validate_window()` check on CLI `--input` windows. | `vuln-critic` (#73) | `VERIFIED_FIXED` | `ac5c503` |
 
 ---
 
@@ -48,3 +52,5 @@ Maintained by the Coordinator (`Gemini 4 Neon (XHigh)`) from reports by `vuln-cr
 - `2026-12-17 03:37` — Committed fixes for `VULN-001`..`VULN-006` (`07a0425`) and `VULN-026` (`8270a6d`); logged `VULN-027`..`VULN-033` from `vuln-critic` (#52).
 - `2026-12-17 03:41` — Committed fixes for `VULN-007`..`VULN-025` and `VULN-027`..`VULN-033` (`1c64e9e`, `b82af23`, `bbae9ec`, `ec346d0`, `fb44aec`, `0d0b2ca`, `be4949f`).
 - `2026-12-17 03:42` — Independent re-verification by `vuln-critic` (#68) confirmed **33/33 vulnerabilities CLOSED** with **0 remaining CRITICAL/HIGH bypasses** on HEAD.
+- `2026-12-17 03:58` — Round-2 deep sweep by `vuln-critic` (#73) found `VULN-034`..`VULN-037`; all 4 fixed & committed (`23210c2`, `ac5c503`, `fe8a0ba`).
+- `2026-12-17 03:59` — Independent Round-2 sign-off by `vuln-critic` (#82) confirmed **`[ALL_CLEAR 37/37]`** (`0` remaining CRITICAL/HIGH/MEDIUM vulnerabilities across `bpf/`, `daemon/`, `reo/`, `configs/`, `deploy/`, `examples/`).

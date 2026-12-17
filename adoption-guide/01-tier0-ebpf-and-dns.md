@@ -33,7 +33,7 @@ make all test check-stack
 ```
 
 Expected verified output (matching [`benchmarks/REPORT.md`](../benchmarks/REPORT.md)):
-- **`reo_xdp.bpf.o`** — max stack offset **`272 bytes`** (`< 512` byte verifier limit).
+- **`reo_xdp.bpf.o`** — max stack offset **`288 bytes`** (`< 512` byte verifier limit).
 - **`reo_tc_egress.bpf.o`** — max stack offset **`280 bytes`** (`< 512` byte verifier limit); contains **both** `reo_tc_egress` and `reo_tc_ingress`.
 - **`test_sketch_math`** — validates `sizeof(struct vm_sketch) == 152` bytes, `sizeof(struct vm_policy) == 32` bytes, zero implicit padding, 64×4-bit HyperLogLog cardinality accuracy, lazy leaky-bucket decay, Q8 fixed-point EWMA (`>> 8`), IAT variance, and IPv4 fragment/non-IPv4 fail-closed behavior.
 
@@ -200,7 +200,7 @@ Security guarantees built into `table inet reo` (`VULN-022`):
 | :--- | :--- | :--- | :--- |
 | **`/sys/kernel/btf/vmlinux: No such file`** | Kernel `< 5.8` or built without `CONFIG_DEBUG_INFO_BTF=y` | `grep CONFIG_DEBUG_INFO_BTF /boot/config-$(uname -r)` | Upgrade to Linux `>= 5.8` with BTF enabled (Ubuntu 20.04+ HWE, Debian 11+, RHEL 9+, Amazon Linux 2023). |
 | **`ip link set dev tap-vm01 xdpdrv` fails (`EOPNOTSUPP`)** | Virtual driver or bridge port lacks native XDP `ndo_bpf` | `dmesg \| tail -n 20` or `ethtool -i tap-vm01` | Fall back cleanly to `xdpgeneric` or **Option B** (`tc` `clsact` with `reo_tc_egress` + `reo_tc_ingress`). |
-| **`BPF program load failed: stack size exceeded`** | Local build flags altered or compiler inlining regressed | `cd bpf && make check-stack` | Keep `-O2` in `bpf/Makefile`; verified stack offsets are `272 B` (`reo_xdp.bpf.o`) and `280 B` (`reo_tc_egress.bpf.o`), well under `512 B`. |
+| **`BPF program load failed: stack size exceeded`** | Local build flags altered or compiler inlining regressed | `cd bpf && make check-stack` | Keep `-O2` in `bpf/Makefile`; verified stack offsets are `288 B` (`reo_xdp.bpf.o`) and `280 B` (`reo_tc_egress.bpf.o`), well under `512 B`. |
 | **`ingress_*` / `syn_ack_cnt` / `icmp_unreach_cnt` stay `0`** | Paired `reo_tc_ingress` not attached on host `tap` egress | `sudo tc filter show dev tap-vm01 egress` | Attach `reo_tc_ingress` to `tap-vm01` `tc egress` sharing `/sys/fs/bpf/reo` maps (`VULN-006`). |
 | **Legitimate IPv6 or fragmented packets dropped in Band 2+** | Expected fail-closed behavior (`REO_DROP_MALFORMED_OR_NON_IP4` / `REO_DROP_FRAGMENT`) | Check `reo_events` ringbuf reason codes (`9` or `10`) and `nft list table inet reo` counters | Reo intentionally fails closed on IPv6, QinQ, and IPv4 fragments in restricted bands (`VULN-003`, `VULN-022`). Keep sandboxes on IPv4 + standard MTU (`<= 1500`). |
 | **DNS queries fail in Band 2 (`throttle_web_only`) or Band 3** | `vm_policy.dns_proxy_ip == 0` or missing from `@reo_dns_proxy` | Check `bpftool map dump pinned /sys/fs/bpf/reo/vm_policy_map` and `nft list set inet reo reo_dns_proxy` | Set `--dns-proxy-ip` / `DaemonConfig.DNSProxyIP` to your proxy IPv4 and add it to `@reo_dns_proxy` (`VULN-002`). |

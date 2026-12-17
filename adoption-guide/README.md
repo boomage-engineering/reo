@@ -39,7 +39,7 @@ All metrics below are directly observed from [`benchmarks/REPORT.md`](../benchma
 | **Steady-State Benign Throttling FPR (after `T_0=0.5` ramp)** | **`0.0000%`** (`4,275` windows) | `<= 0.5%` | [`benchmarks/REPORT.md`](../benchmarks/REPORT.md) |
 | **Tier 2 Escalation Rate (400-VM fleet, 1% abuse)** | **`0.0500%`** unique events (`0.900%` cut windows) | `< 1.0%` of fleet | [`benchmarks/REPORT.md`](../benchmarks/REPORT.md) |
 | **Closed-Loop Jev Retraining Uplift (Future Wave)** | **MCC `0.7490 -> 0.9875`** (Unseen recall `0.2913 -> 0.9709`) | Catch silent FNs | [`benchmarks/REPORT.md`](../benchmarks/REPORT.md) |
-| **Tier 0 eBPF Verifier Stack Footprint** | **`272 B`** (XDP) / **`280 B`** (`tc_egress`) | `< 512 B` kernel limit | [`benchmarks/REPORT.md`](../benchmarks/REPORT.md) |
+| **Tier 0 eBPF Verifier Stack Footprint** | **`288 B`** (XDP) / **`280 B`** (`tc_egress`) | `< 512 B` kernel limit | [`bpf/Makefile`](../bpf/Makefile) |
 | **Tier 0 Map ABI Sizes** | `vm_sketch`: **`152 B`** • `vm_policy`: **`32 B`** | Zero implicit padding | [`bpf/reo_common.h`](../bpf/reo_common.h) |
 
 > **Defense Economics vs. Abuse Economics:** Campaigns like Purpleurchin forced cloud providers to burn over `$100,000` in infrastructure to mine a single Monero (`$7–$15/month` per free account). With Reo, scoring `100,000` VMs every `10 s` consumes less than `0.5%` of a single CPU core in the Go daemon and keeps heavy Tier 2 inspection below `1%` of fleet windows.
@@ -85,4 +85,4 @@ Reo is designed to roll out incrementally alongside your existing firewall and c
 3. **[03 — Tier 2 Deep Escalation & Periodic Async Jev Grading](03-tier2-and-async-jev-grading.md)**
    Configuring `< 1%` HDBSCAN TLS clustering and process snapshotting safely, running the `40/30/20/10` Periodic Jev Auditor (`python -m reo audit`), acting on heuristic scorecards, enforcing the `L*(f)` leakage gate, and distilling `SecJev` on A100/H100 HBM GPUs.
 4. **[04 — Security Hardening Checklist, Runbooks & Validation](04-security-hardening-and-runbooks.md)**
-   Summary of all 33 verified security controls (`VULN-001`–`VULN-033`), incident runbooks (Purpleurchin Stratum Proxy, Netlify Polymorphic Miner, Railway Proxy Farm, Legitimate Customer FP Appeal), and end-to-end validation commands.
+   Summary of all 37 verified security controls (`VULN-001`–`VULN-037`), incident runbooks (Purpleurchin Stratum Proxy, Netlify Polymorphic Miner, Railway Proxy Farm, Legitimate Customer FP Appeal), and end-to-end validation commands.

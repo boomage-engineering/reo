@@ -1,10 +1,10 @@
 # 04 — Security Hardening Checklist, Runbooks & Validation
 
-This guide summarizes the security invariants verified across Reo's codebase ([`VULN_TRACKER.md`](../VULN_TRACKER.md): **33/33 vulnerabilities verified closed**), provides step-by-step incident runbooks modeled on real-world freejacking post-mortems ([`docs/case-studies.md`](../docs/case-studies.md)), and lists end-to-end validation commands.
+This guide summarizes the security invariants verified across Reo's codebase ([`VULN_TRACKER.md`](../VULN_TRACKER.md): **37/37 vulnerabilities verified closed**), provides step-by-step incident runbooks modeled on real-world freejacking post-mortems ([`docs/case-studies.md`](../docs/case-studies.md)), and lists end-to-end validation commands.
 
 ---
 
-## 1. Production Security Hardening Checklist (`33/33` Verified)
+## 1. Production Security Hardening Checklist (`37/37` Verified)
 
 Before promoting Reo to production enforcement, verify every control below is active in your deployment:
 
@@ -16,7 +16,7 @@ Before promoting Reo to production enforcement, verify every control below is ac
   - Paired `reo_tc_ingress` is attached on host `tap` egress so `ingress_*_ewma`, `syn_ack_cnt`, `rst_cnt`, and `icmp_unreach_cnt` remain live.
   - `last_decay_ns` tick-aligned EWMA decay prevents high-PPS clock freeze (`> 3.7 pps`).
 - [x] **Zero-Pickle Model Artifacts & Safe Checkpoint Loading (`VULN-013`, `VULN-020`, `VULN-024`):** Tier 1 models export strictly as LightGBM JSON + `tier1_scorer.json` (never `.pkl`), `LocalSecJevClient` enforces `local_files_only=True, trust_remote_code=False, use_safetensors=True`, and `HostedJevHTTPClient` blocks SSRF (`localhost`, metadata IPs, HTTP redirects), bounds responses to `64 KiB`, and fails open on `NaN` or `HTTPException`.
-- [x] **Bounded Memory & Anti-Injection (`VULN-004`, `VULN-015`, `VULN-017`, `VULN-025`, `VULN-033`):** All eBPF maps use `LRU_PERCPU_HASH` / `LRU_HASH` (`4,096` VMs, `65,536` buckets/DNS IPs); Go `TrustTracker` (`DefaultMaxVMs=65536`), Python `TrustTracker`, `DNSIPCorrelator`, and `ContinuousHeuristicGrader` bound per-VM state via LRU/deque under `systemd` `MemoryMax=512M`; `SubprocessNftBpfBackend` strictly regex-validates `vm_id`, `nft_table`, and pin paths.
+- [x] **Bounded Memory, Cross-CPU Enforcement & Anti-Injection (`VULN-004`, `VULN-015`, `VULN-017`, `VULN-025`, `VULN-034`, `VULN-035`, `VULN-036`, `VULN-037`):** All eBPF maps use `LRU_PERCPU_HASH` / `LRU_HASH` (`4,096` VMs, `65,536` buckets/DNS IPs) plus global `vm_enforce_state_map` (`24 B`) for cross-CPU atomic conn/throttle limits without pre-drop self-lockout; Go `TrustTracker`, Python `TrustTracker`, `DNSIPCorrelator`, and `ContinuousHeuristicGrader` bound per-VM state via LRU/deque under `MemoryMax=512M`; `reo/cli.py` bounds JSONL reads and rejects `NaN`/`Infinity`; `SubprocessNftBpfBackend` strictly regex-validates `vm_id`, `nft_table`, and pin paths.
 - [x] **Cross-Layer ABI Parity (`VULN-011`, `VULN-023`, `VULN-033`):** `vm_sketch` (`152 B`), `vm_policy` (`32 B`), `vm_id_to_u32` (SHA-256 lower 32 bits), `throttle_bps_limit` (bits/sec), `max_dst_ip_bucket_level` (`[0.0, 2.0]`), and the `22` `TIER1_FAST_FEATURES` are bit-exact across C (`bpf/`), Go (`daemon/`), and Python (`reo/`).
 
 ---
