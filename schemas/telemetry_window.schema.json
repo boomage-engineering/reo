@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mrin-oss.local/reo/schemas/telemetry_window.schema.json",
+  "$id": "https://github.com/boomage-engineering/reo/schemas/telemetry_window.schema.json",
   "title": "ReoTelemetryWindow",
   "description": "Canonical sanitized VM network telemetry window shared across collector, real-time engine, periodic Jev auditor, and training pipeline. Contains ZERO guest-controlled free-form strings.",
   "type": "object",

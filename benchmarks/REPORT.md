@@ -27,7 +27,7 @@ Measured on CPU (single-VM `N=2000`, batch size `500`).
 
 ### 1.2 Go Tier 1 Daemon (`daemon/`)
 
-Command: `PATH="/home/amit/.local/bin:$PATH" go test -bench=. -benchmem ./...`
+Command: `go test -bench=. -benchmem ./...`
 
 | Benchmark | Iterations | ns/op | µs/VM | Throughput (VMs/sec/core) | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |

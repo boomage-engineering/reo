@@ -62,7 +62,7 @@ If you only inspect VMs you already blocked, you never discover **silent False N
 ### 2.2 Running `python -m reo audit`
 
 ```bash
-cd /home/amit/mrin-oss/reo
+# From the repository root:
 .venv/bin/python -m reo audit \
     --input /var/lib/reo/telemetry_windows.jsonl \
     --budget 100 \
@@ -102,7 +102,7 @@ Before any new Tier 1 model ships to `reo-daemon`, `reo/training/train_tier1.py`
 4. **Temporal + Leave-One-Abuse-Class-Out Holdouts + Fold-Local SMOTE:** Applies SMOTE **strictly inside** imbalanced training folds (`< 10%` minority class) with exact Bayes prior log-odds threshold calibration (`_calibrate_threshold_for_prior`), and gates on MCC, benign FPR (`<= 0.5%` / `<= 0.05%` cut), unseen-attack recall, and CPU p95 latency.
 
 ```bash
-cd /home/amit/mrin-oss/reo
+# From the repository root:
 .venv/bin/python -m reo train \
     --input /var/lib/reo/silver_and_gold.jsonl \
     --leakage-threshold 0.85 \

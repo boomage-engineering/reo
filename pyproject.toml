@@ -5,8 +5,33 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "reo"
 version = "0.1.0"
-description = "Tier 0/1/2 VM sandbox network abuse defense with EMA trust scoring and periodic Jev heuristic grading"
+description = "Low-cost Tier 0/1/2 VM sandbox network abuse defense with eBPF sketches, EMA trust bands, and periodic Jev heuristic grading"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
+keywords = [
+    "ebpf",
+    "xdp",
+    "sandbox-security",
+    "cloud-security",
+    "cryptojacking",
+    "ddos-mitigation",
+    "network-security",
+    "lightgbm",
+    "hdbscan",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: System :: Networking :: Firewalls",
+]
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.12",
@@ -17,6 +42,14 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+
+[project.scripts]
+reo = "reo.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/boomage-engineering/reo"
+Repository = "https://github.com/boomage-engineering/reo"
+Issues = "https://github.com/boomage-engineering/reo/issues"
 
 [tool.setuptools.packages.find]
 include = ["reo*"]

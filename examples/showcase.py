@@ -2,7 +2,7 @@
 """Reo End-to-End Example & Full-Codebase Audit / Vuln-Critic Defense Showcase.
 
 Run with:
-    /home/amit/mrin-oss/reo/.venv/bin/python /home/amit/mrin-oss/reo/examples/showcase.py
+    python examples/showcase.py   # or: make showcase
 """
 
 from __future__ import annotations

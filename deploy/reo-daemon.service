@@ -1,6 +1,6 @@
 [Unit]
 Description=Reo Tier 1 Trust Scorer and Graduated Enforcement Daemon
-Documentation=https://github.com/mrin-oss/reo
+Documentation=https://github.com/boomage-engineering/reo
 After=network-online.target nftables.service
 Wants=network-online.target
 

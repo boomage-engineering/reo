@@ -71,10 +71,10 @@ Before promoting Reo to production enforcement, verify every control below is ac
 
 ## 3. Quick-Start Validation Commands
 
-Run the full verification suite from `/home/amit/mrin-oss/reo/` after any configuration, kernel, or model change:
+Run the full verification suite from the repository root after any configuration, kernel, or model change:
 
 ```bash
-cd /home/amit/mrin-oss/reo
+# From the repository root (or simply run: make test)
 
 # 1. End-to-end showcase (Trust trajectories, Periodic Jev retrain, 6 live exploit defenses)
 .venv/bin/python examples/showcase.py

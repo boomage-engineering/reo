@@ -255,7 +255,8 @@ def run_go_daemon_benchmark() -> dict[str, Any]:
         }
 
     env = dict(os.environ)
-    env["PATH"] = f"/home/amit/.local/bin:{env.get('PATH', '')}"
+    local_bin = os.path.expanduser("~/.local/bin")
+    env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
 
     cmd = ["go", "test", "-bench=.", "-benchmem", "./..."]
     proc = subprocess.run(
@@ -298,7 +299,7 @@ def run_go_daemon_benchmark() -> dict[str, Any]:
     return {
         "available": proc.returncode == 0 and len(benchmarks) > 0,
         "returncode": proc.returncode,
-        "command": 'PATH="/home/amit/.local/bin:$PATH" go test -bench=. -benchmem ./...',
+        "command": "go test -bench=. -benchmem ./...",
         "benchmarks": benchmarks,
         "raw_output": raw_output,
     }

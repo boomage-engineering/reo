@@ -28,7 +28,7 @@ sudo mkdir -p /sys/fs/bpf/reo
 Run `make all test check-stack` inside [`bpf/`](../bpf/Makefile):
 
 ```bash
-cd /home/amit/mrin-oss/reo/bpf
+cd bpf
 make all test check-stack
 ```
 
@@ -149,10 +149,10 @@ Reo pairs in-kernel eBPF enforcement with an atomic `table inet reo` nftables po
 
 ```bash
 # 1. Dry-run syntax validation before touching live rules
-sudo nft -c -f /home/amit/mrin-oss/reo/deploy/nftables_reo_template.nft
+sudo nft -c -f deploy/nftables_reo_template.nft
 
 # 2. Apply atomically
-sudo nft -f /home/amit/mrin-oss/reo/deploy/nftables_reo_template.nft
+sudo nft -f deploy/nftables_reo_template.nft
 
 # 3. Seed your sandbox DNS proxy IP(s) into @reo_dns_proxy
 sudo nft add element inet reo reo_dns_proxy '{ 10.200.0.1 }'

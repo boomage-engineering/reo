@@ -1,3 +1,3 @@
-module github.com/mrin-oss/reo/daemon
+module github.com/boomage-engineering/reo/daemon
 
 go 1.23
