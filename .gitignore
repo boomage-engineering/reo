@@ -7,3 +7,4 @@ artifacts/
 *.joblib
 *.txt.tmp
 bpf/test_sketch_math
+*.egg-info/

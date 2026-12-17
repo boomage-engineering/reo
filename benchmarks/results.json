@@ -116,7 +116,7 @@
           "extra": ""
         }
       ],
-      "raw_output": "goos: linux\ngoarch: amd64\npkg: github.com/boomage-engineering/reo/daemon\ncpu: AMD Ryzen 9 5900X 12-Core Processor            \nBenchmarkGBDT50TreesOnly-24        \t 3905209\t       306.7 ns/op\t       0 B/op\t       0 allocs/op\nBenchmarkScoreVM_GBDT50Trees-24    \t 2458047\t       489.4 ns/op\t       0 B/op\t       0 allocs/op\nPASS\nok  \tgithub.com/mrin-oss/reo/daemon\t3.248s"
+      "raw_output": "goos: linux\ngoarch: amd64\npkg: github.com/boomage-engineering/reo/daemon\ncpu: AMD Ryzen 9 5900X 12-Core Processor            \nBenchmarkGBDT50TreesOnly-24        \t 3905209\t       306.7 ns/op\t       0 B/op\t       0 allocs/op\nBenchmarkScoreVM_GBDT50Trees-24    \t 2458047\t       489.4 ns/op\t       0 B/op\t       0 allocs/op\nPASS\nok  \tgithub.com/boomage-engineering/reo/daemon\t3.248s"
     }
   },
   "case_studies": {

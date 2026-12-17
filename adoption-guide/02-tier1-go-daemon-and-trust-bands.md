@@ -69,7 +69,7 @@ Follow [`deploy/README.md`](../deploy/README.md) and [`deploy/reo-daemon.service
 
 ```bash
 # 1. Run Go unit & race tests and build the static binary (Go 1.23+)
-cd /home/amit/mrin-oss/reo/daemon
+cd daemon
 go test -race -v ./...
 go build -o reo-daemon .
 sudo install -m 0755 reo-daemon /usr/local/bin/reo-daemon
@@ -100,7 +100,7 @@ Key `reo-daemon.service` security & resource constraints:
 Reo **never** uses Python `pickle` for model artifacts (`VULN-013`, `VULN-020`). Instead, `python -m reo train` validates features through the `L*(f) <= 0.85` leakage gate, temporal holdout, and leave-one-abuse-class-out unseen-attack splits, then exports a portable LightGBM `dump_model()` JSON (`<= 16 MiB` limit, max tree depth `32` in `daemon/gbdt.go`):
 
 ```bash
-cd /home/amit/mrin-oss/reo
+# From the repository root:
 .venv/bin/python -m reo train \
     --input /var/lib/reo/labeled_windows.jsonl \
     --export-lgb-json /etc/reo/configs/tier1_gbdt.json \
