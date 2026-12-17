@@ -8,6 +8,7 @@ Enforces two non-negotiable invariants:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from enum import Enum
 from pathlib import Path
@@ -176,3 +177,22 @@ def band_from_trust(trust: float) -> EnforcementBand:
     if trust > 0.2:
         return EnforcementBand.CURATED_ALLOWLIST
     return EnforcementBand.CUT_AND_ESCALATE
+
+
+def vm_id_to_u32(vm_id: str | int) -> int:
+    """Canonical deterministic uint32 VM ID mapping shared by controller, DNS proxy, and BPF maps.
+
+    Numeric strings / ints in [1, 2**32 - 1] pass through directly; arbitrary string IDs
+    use the big-endian first 4 bytes of SHA-256 (clamped away from 0).
+    """
+    if isinstance(vm_id, int):
+        val = vm_id & 0xFFFFFFFF
+        return val if val != 0 else 1
+    s = str(vm_id).strip()
+    if s.isdigit():
+        val = int(s) & 0xFFFFFFFF
+        return val if val != 0 else 1
+    digest = hashlib.sha256(s.encode("utf-8")).digest()
+    val = int.from_bytes(digest[:4], "big")
+    return val if val != 0 else 1
+
