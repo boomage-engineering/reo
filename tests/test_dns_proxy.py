@@ -310,6 +310,9 @@ def test_entropy_distinguishes_legitimate_vs_tunneling_and_dga() -> None:
         ("bcdfghjklmnpqrstvwxz.evil.com", QTYPE_A),
         # NULL tunneling query
         ("a1b2c3d4e5f60718293a.tun.evil.com", QTYPE_NULL),
+        # VULN-029: 7-char label splitting tunneling bypass
+        ("a1b2c3d.e4f5g6h.i7j8k9l.m0n1o2p.q3r4s5t.evil.com", QTYPE_A),
+        ("a1b2c3d.e4f5g6h.i7j8k9l.m0n1o2p.q3r4s5t.evil.com", QTYPE_TXT),
     ]
     for domain, qtype in malicious_tunnels:
         m = analyze_domain_tunneling(domain, qtype)
@@ -400,11 +403,21 @@ def test_correlator_ttl_expiration() -> None:
     assert expired.is_dns_preceded is False
     assert correlator.cache_size("vm-ttl") == 0
 
-    # Huge spoofed TTL (e.g. 2^31 - 1 seconds) is clamped to max_ttl_s (default 86400s)
-    spoofed_pkt = build_dns_response("api.github.com", QTYPE_A, ["140.82.113.7"], ttl=0x7FFFFFFF)
+    # Huge spoofed TTL (0xFFFFFFFF = ~136 years) is clamped to max_ttl_s (default 3600s)
+    spoofed_pkt = build_dns_response("api.github.com", QTYPE_A, ["140.82.113.7"], ttl=0xFFFFFFFF)
     upd = correlator.record_dns_response("vm-ttl", spoofed_pkt, t0)
     assert upd is not None
-    assert upd.expires_ns == t0 + 86_400 * 1_000_000_000
+    assert upd.expires_ns == t0 + 3_600 * 1_000_000_000
+    assert correlator.check_connection("vm-ttl", "140.82.113.7", t0 + 3_600 * 1_000_000_000).is_dns_preceded is True
+    assert correlator.check_connection("vm-ttl", "140.82.113.7", t0 + 3_600 * 1_000_000_000 + 1).is_dns_preceded is False
+
+    # u64 saturation guard: huge now_ns + ttl must not raise struct.error
+    near_u64_max = (1 << 64) - 10
+    upd_sat = correlator.record_dns_response("vm-ttl", spoofed_pkt, near_u64_max)
+    assert upd_sat is not None
+    assert upd_sat.expires_ns == 0xFFFFFFFFFFFFFFFF
+    (packed_exp,) = struct.unpack("=Q", upd_sat.val_bytes[:8])
+    assert packed_exp == 0xFFFFFFFFFFFFFFFF
 
 
 def test_correlator_bounded_lru_eviction_and_isolation() -> None:
@@ -552,3 +565,49 @@ def test_correlator_vm_id_to_u32_parity_and_monotonic_default() -> None:
         corr = correlator.check_connection(vm_id, "151.101.0.223")
         assert corr.is_dns_preceded is True
         assert corr.asn_tier == ASNReputationTier.TRUSTED_CDN_REGISTRY
+
+
+def test_correlator_cname_forgery_and_unsolicited_answer_rejection() -> None:
+    """VULN-027: Reject unsolicited A records and prevent CNAME upgrades to TRUSTED."""
+    correlator = DNSIPCorrelator()
+    t0 = 2_000_000_000_000
+
+    # 1. CNAME reputation forgery: evil.com -> CNAME pypi.org -> A 198.51.100.200 (neutral IP)
+    forged_pkt = build_dns_response(
+        "evil.com",
+        QTYPE_A,
+        [
+            ("evil.com", QTYPE_CNAME, 60, "pypi.org"),
+            ("pypi.org", QTYPE_A, 60, "198.51.100.200"),
+        ],
+    )
+    upd = correlator.record_dns_response("vm-forge", forged_pkt, t0)
+    assert upd is not None
+    assert upd.asn_tier == ASNReputationTier.NEUTRAL
+    corr = correlator.check_connection("vm-forge", "198.51.100.200", t0 + 1_000_000)
+    assert corr.is_dns_preceded is True
+    assert corr.asn_tier == ASNReputationTier.NEUTRAL
+
+    # 2. CNAME risk propagation: evil.com -> CNAME pool.supportxmr.com -> A 198.51.100.202
+    risky_cname_pkt = build_dns_response(
+        "evil.com",
+        QTYPE_A,
+        [
+            ("evil.com", QTYPE_CNAME, 60, "pool.supportxmr.com"),
+            ("pool.supportxmr.com", QTYPE_A, 60, "198.51.100.202"),
+        ],
+    )
+    upd_risky = correlator.record_dns_response("vm-forge", risky_cname_pkt, t0)
+    assert upd_risky is not None
+    assert upd_risky.asn_tier == ASNReputationTier.KNOWN_MINING_POOL
+
+    # 3. Unsolicited A record injection: query evil.com, answer is for unrelated pypi.org
+    unsolicited_pkt = build_dns_response(
+        "evil.com",
+        QTYPE_A,
+        [
+            ("pypi.org", QTYPE_A, 60, "198.51.100.201"),
+        ],
+    )
+    assert correlator.record_dns_response("vm-forge", unsolicited_pkt, t0) is None
+    assert correlator.check_connection("vm-forge", "198.51.100.201", t0 + 1_000_000).is_dns_preceded is False

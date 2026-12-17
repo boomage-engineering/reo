@@ -13,7 +13,7 @@ import ipaddress
 import socket
 import struct
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Iterable
@@ -22,6 +22,7 @@ from reo.dns_proxy.entropy import TunnelingMetrics, analyze_domain_tunneling
 from reo.dns_proxy.wire import (
     QTYPE_A,
     QTYPE_AAAA,
+    QTYPE_CNAME,
     DNSResponse,
     parse_dns_query,
     parse_dns_response,
@@ -29,7 +30,8 @@ from reo.dns_proxy.wire import (
 
 DEFAULT_MAX_DNS_ENTRIES = 65_536       # Matches REO_MAX_DNS_IPS in bpf/reo_common.h
 DEFAULT_MAX_ENTRIES_PER_VM = 4_096
-DEFAULT_MAX_TTL_SECONDS = 86_400       # Cap huge attacker-supplied TTLs (24h)
+DEFAULT_MAX_TTL_SECONDS = 3_600        # Cap attacker-supplied TTLs (1h default; configurable)
+_U64_MAX = 0xFFFFFFFFFFFFFFFF
 
 
 class ASNReputationTier(str, Enum):
@@ -233,7 +235,8 @@ def _pack_bpf_kv(
     """Pack C-ABI ``struct dns_ip_key`` (8B) and ``struct dns_ip_val`` (16B)."""
     vm_u32 = _vm_id_to_u32(vm_id)
     tier_id = ASN_TIER_TO_ID[asn_tier]
-    val_bytes = struct.pack("=QII", max(0, int(expires_ns)), tier_id, 0)
+    safe_expires = min(_U64_MAX, max(0, int(expires_ns)))
+    val_bytes = struct.pack("=QII", safe_expires, tier_id, 0)
     try:
         ip_net = socket.inet_pton(socket.AF_INET, resolved_ip)
         key_bytes = struct.pack("=I4s", vm_u32, ip_net)
@@ -348,22 +351,31 @@ class DNSIPCorrelator:
         elif resolved_tier == ASNReputationTier.KNOWN_MINING_POOL:
             self._mining_pool_domains.add(dom)
 
-    def _classify_domain(self, *names: str) -> ASNReputationTier:
-        best = ASNReputationTier.NEUTRAL
-        for raw_name in names:
-            host = raw_name.strip(".").lower()
-            if not host:
-                continue
-            tier = ASNReputationTier.NEUTRAL
-            if any(_domain_matches(host, d) for d in self._mining_pool_domains):
-                tier = ASNReputationTier.KNOWN_MINING_POOL
-            elif any(_domain_matches(host, d) for d in self._low_rep_domains):
-                tier = ASNReputationTier.LOW_REP_BULLETPROOF
-            elif any(_domain_matches(host, d) for d in self._trusted_domains):
-                tier = ASNReputationTier.TRUSTED_CDN_REGISTRY
-            if _TIER_PRIORITY[tier] > _TIER_PRIORITY[best]:
-                best = tier
-        return best
+    def _classify_single_domain(self, name: str) -> ASNReputationTier:
+        host = name.strip(".").lower()
+        if not host:
+            return ASNReputationTier.NEUTRAL
+        if any(_domain_matches(host, d) for d in self._mining_pool_domains):
+            return ASNReputationTier.KNOWN_MINING_POOL
+        if any(_domain_matches(host, d) for d in self._low_rep_domains):
+            return ASNReputationTier.LOW_REP_BULLETPROOF
+        if any(_domain_matches(host, d) for d in self._trusted_domains):
+            return ASNReputationTier.TRUSTED_CDN_REGISTRY
+        return ASNReputationTier.NEUTRAL
+
+    def _classify_domain_chain(self, qname: str, *cname_targets: str) -> ASNReputationTier:
+        """Classify queried domain and CNAME chain without ever upgrading trust from CNAMEs."""
+        tier = self._classify_single_domain(qname)
+        for cname in cname_targets:
+            c_tier = self._classify_single_domain(cname)
+            # Only risk-escalating tiers (LOW_REP_BULLETPROOF / KNOWN_MINING_POOL) may
+            # propagate from a CNAME; a CNAME can NEVER upgrade a NEUTRAL qname to TRUSTED.
+            if c_tier in (
+                ASNReputationTier.KNOWN_MINING_POOL,
+                ASNReputationTier.LOW_REP_BULLETPROOF,
+            ) and _TIER_PRIORITY[c_tier] > _TIER_PRIORITY[tier]:
+                tier = c_tier
+        return tier
 
     def _classify_ip_and_asn(
         self,
@@ -403,7 +415,14 @@ class DNSIPCorrelator:
                 del self._vm_caches[vm_id]
         self._global_lru.pop((vm_id, norm_ip), None)
 
-    def _put_cache(self, vm_id: str, norm_ip: str, entry: ResolvedEntry) -> None:
+    def _put_cache(
+        self,
+        vm_id: str,
+        norm_ip: str,
+        entry: ResolvedEntry,
+        *,
+        max_expires_ns: int | None = None,
+    ) -> None:
         vm_cache = self._vm_caches.get(vm_id)
         if vm_cache is None:
             vm_cache = OrderedDict()
@@ -413,7 +432,10 @@ class DNSIPCorrelator:
         if norm_ip in vm_cache:
             vm_cache.move_to_end(norm_ip)
             existing = vm_cache[norm_ip]
-            existing.expires_ns = max(existing.expires_ns, entry.expires_ns)
+            merged_exp = max(existing.expires_ns, entry.expires_ns)
+            if max_expires_ns is not None and merged_exp > max_expires_ns:
+                merged_exp = max_expires_ns
+            existing.expires_ns = merged_exp
             if _TIER_PRIORITY[entry.asn_tier] > _TIER_PRIORITY[existing.asn_tier]:
                 existing.asn_tier = entry.asn_tier
             self._global_lru.move_to_end(gkey)
@@ -464,15 +486,39 @@ class DNSIPCorrelator:
         if resp.is_nxdomain:
             return None
 
+        # Follow CNAME chain strictly from resp.qname to reject unsolicited answer injection.
+        qname_norm = resp.qname.strip(".").lower()
+        cname_edges: dict[str, list[str]] = {}
+        for ans in resp.answers:
+            if ans.rtype == QTYPE_CNAME and isinstance(ans.value, str):
+                src = ans.name.strip(".").lower()
+                dst = ans.value.strip(".").lower()
+                if src and dst:
+                    cname_edges.setdefault(src, []).append(dst)
+
+        valid_names: set[str] = {qname_norm} if qname_norm else set()
+        followed_cnames: list[str] = []
+        queue: deque[str] = deque(valid_names)
+        while queue:
+            cur_name = queue.popleft()
+            for target in cname_edges.get(cur_name, ()):
+                if target not in valid_names:
+                    valid_names.add(target)
+                    followed_cnames.append(target)
+                    queue.append(target)
+
         ip_answers = [
             ans
             for ans in resp.answers
-            if ans.rtype in (QTYPE_A, QTYPE_AAAA) and isinstance(ans.value, str)
+            if ans.rtype in (QTYPE_A, QTYPE_AAAA)
+            and isinstance(ans.value, str)
+            and ans.name.strip(".").lower() in valid_names
         ]
         if not ip_answers:
             return None
 
-        domain_tier = self._classify_domain(resp.qname, *resp.cname_records)
+        domain_tier = self._classify_domain_chain(qname_norm, *followed_cnames)
+        max_expires_ns = min(_U64_MAX, ts_ns + self.max_ttl_s * 1_000_000_000)
 
         updates: list[BPFMapUpdate] = []
         resolved_ips: list[str] = []
@@ -482,10 +528,15 @@ class DNSIPCorrelator:
             resolved_ips.append(norm_ip)
             ip_asn_tier = self._classify_ip_and_asn(norm_ip, dst_asn)
             tier = self._combine_tiers(domain_tier, ip_asn_tier)
-            clamped_ttl = min(self.max_ttl_s, max(0, int(ans.ttl)))
-            expires_ns = ts_ns + clamped_ttl * 1_000_000_000
+            clamped_ttl = min(max(0, int(ans.ttl)), self.max_ttl_s)
+            expires_ns = min(_U64_MAX, ts_ns + clamped_ttl * 1_000_000_000, max_expires_ns)
 
-            self._put_cache(vm_id, norm_ip, ResolvedEntry(expires_ns=expires_ns, asn_tier=tier))
+            self._put_cache(
+                vm_id,
+                norm_ip,
+                ResolvedEntry(expires_ns=expires_ns, asn_tier=tier),
+                max_expires_ns=max_expires_ns,
+            )
             key_bytes, val_bytes = _pack_bpf_kv(vm_id, norm_ip, expires_ns, tier)
             upd = BPFMapUpdate(
                 map_name="vm_dns_resolved_ip_map",

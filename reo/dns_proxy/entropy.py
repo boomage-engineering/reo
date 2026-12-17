@@ -22,7 +22,9 @@ class TunnelingMetrics:
 
     max_label_entropy: float
     mean_label_entropy: float
+    subdomain_entropy: float
     max_label_length: int
+    total_subdomain_length: int
     subdomain_depth: int
     total_qname_length: int
     consonant_ratio: float
@@ -88,7 +90,9 @@ def analyze_domain_tunneling(qname: str, qtype: int = 1) -> TunnelingMetrics:
         return TunnelingMetrics(
             max_label_entropy=0.0,
             mean_label_entropy=0.0,
+            subdomain_entropy=0.0,
             max_label_length=0,
+            total_subdomain_length=0,
             subdomain_depth=subdomain_depth,
             total_qname_length=total_len,
             consonant_ratio=0.0,
@@ -109,6 +113,14 @@ def analyze_domain_tunneling(qname: str, qtype: int = 1) -> TunnelingMetrics:
     max_cons = max(cons_ratios)
     max_dig = max(dig_ratios)
 
+    # Aggregate subdomain check (labels excluding eTLD+1) to defeat short-label splitting.
+    subdomain_labels = labels[:-2] if len(labels) > 2 else []
+    concat_sub = "".join(subdomain_labels)
+    total_sub_len = len(concat_sub)
+    sub_entropy = shannon_entropy(concat_sub)
+    sub_cons = consonant_ratio(concat_sub)
+    sub_dig = digit_ratio(concat_sub)
+
     # Evaluate per-label high-entropy / encoding-payload triggers so one benign label
     # cannot mask an encoded subdomain label (or vice versa).
     is_high_entropy = False
@@ -126,20 +138,31 @@ def analyze_domain_tunneling(qname: str, qtype: int = 1) -> TunnelingMetrics:
             is_high_entropy = True
             break
 
+    # Aggregate subdomain triggers against 7-char or short-label payload splitting.
+    if not is_high_entropy and total_sub_len > 0:
+        if total_sub_len >= 32 and sub_entropy >= 3.40:
+            is_high_entropy = True
+        elif subdomain_depth >= 5 and total_sub_len >= 20 and sub_entropy >= 3.20:
+            is_high_entropy = True
+        elif total_sub_len >= 24 and sub_entropy >= 3.20 and (sub_dig >= 0.30 or sub_cons >= 0.72):
+            is_high_entropy = True
+
     is_tunneling_suspect = bool(
         is_high_entropy
         or int(qtype) == QTYPE_NULL
-        or (is_tunneling_qtype and (max_len >= 16 or max_entropy >= 3.20))
+        or (is_tunneling_qtype and (max_len >= 16 or total_sub_len >= 16 or max_entropy >= 3.20))
     )
 
     return TunnelingMetrics(
         max_label_entropy=float(max_entropy),
         mean_label_entropy=float(mean_entropy),
+        subdomain_entropy=float(sub_entropy),
         max_label_length=int(max_len),
+        total_subdomain_length=int(total_sub_len),
         subdomain_depth=int(subdomain_depth),
         total_qname_length=int(total_len),
-        consonant_ratio=float(max_cons),
-        digit_ratio=float(max_dig),
+        consonant_ratio=float(max(max_cons, sub_cons)),
+        digit_ratio=float(max(max_dig, sub_dig)),
         is_high_entropy=is_high_entropy,
         is_tunneling_qtype=is_tunneling_qtype,
         is_tunneling_suspect=is_tunneling_suspect,
