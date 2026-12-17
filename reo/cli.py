@@ -42,7 +42,7 @@ from reo.engine import (
     Tier2Escalator,
     TrustTracker,
 )
-from reo.schema import AbuseCategory, EnforcementBand, extract_feature_matrix
+from reo.schema import AbuseCategory, EnforcementBand, extract_feature_matrix, validate_window
 from reo.training import train_and_validate_tier1
 
 
@@ -70,15 +70,39 @@ def _build_fitted_scorer(
     return scorer
 
 
-def _load_jsonl(path: Path) -> list[dict[str, Any]]:
-    """Read a JSONL file into a list of dicts."""
+_MAX_JSONL_RECORDS = 100_000
+_MAX_JSONL_LINE_BYTES = 1_048_576
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant is not allowed: {token!r}")
+
+
+def _load_jsonl(
+    path: Path,
+    *,
+    max_records: int = _MAX_JSONL_RECORDS,
+    max_line_bytes: int = _MAX_JSONL_LINE_BYTES,
+) -> list[dict[str, Any]]:
+    """Read a bounded JSONL file into a list of dicts, rejecting non-finite constants."""
     records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as fh:
-        for line_no, raw in enumerate(fh, start=1):
-            stripped = raw.strip()
+    with path.open("rb") as fh:
+        line_no = 0
+        while True:
+            raw_bytes = fh.readline(max_line_bytes + 1)
+            if not raw_bytes:
+                break
+            line_no += 1
+            if len(raw_bytes.rstrip(b"\r\n")) > max_line_bytes:
+                raise ValueError(
+                    f"{path}:{line_no}: JSONL line exceeds max_line_bytes ({max_line_bytes})"
+                )
+            stripped = raw_bytes.decode("utf-8").strip()
             if not stripped:
                 continue
-            obj = json.loads(stripped)
+            if len(records) >= max_records:
+                raise ValueError(f"{path}: JSONL record count exceeds max_records ({max_records})")
+            obj = json.loads(stripped, parse_constant=_reject_non_finite)
             if not isinstance(obj, dict):
                 raise ValueError(f"{path}:{line_no}: expected JSON object, got {type(obj).__name__}")
             records.append(obj)
@@ -334,10 +358,11 @@ def _run_audit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     if args.input is not None:
         raw_records = _load_jsonl(Path(args.input))
-        windows = [
-            rec["window"] if "window" in rec and isinstance(rec["window"], dict) else rec
-            for rec in raw_records
-        ]
+        windows = []
+        for rec in raw_records:
+            win = rec["window"] if "window" in rec and isinstance(rec["window"], dict) else rec
+            validate_window(win)
+            windows.append(win)
     else:
         sim = SandboxTrafficSimulator(seed=args.seed)
         windows, _ = sim.generate_dataset(
@@ -467,6 +492,7 @@ def _run_train(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         labels: list[str] = []
         for rec in raw_records:
             win = rec["window"] if "window" in rec and isinstance(rec["window"], dict) else rec
+            validate_window(win)
             if "abuse_category" in rec:
                 lbl = str(rec["abuse_category"])
             elif "label" in rec:
@@ -832,8 +858,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_trn.add_argument("--abuse-ratio", type=float, default=0.15, help="Simulated abuse ratio")
     p_trn.add_argument("--leakage-threshold", type=float, default=0.85, help="Max allowed L*(f) (default: 0.85)")
     p_trn.add_argument("--min-mcc", type=float, default=0.60, help="Minimum temporal MCC gate (default: 0.60)")
-    p_trn.add_argument("--max-benign-fpr", type=float, default=0.02, help="Max temporal benign FPR (default: 0.02)")
-    p_trn.add_argument("--max-latency-us", type=float, default=250.0, help="Max single-VM p95 us (default: 250.0)")
+    p_trn.add_argument("--max-benign-fpr", type=float, default=0.005, help="Max temporal benign FPR (default: 0.005)")
+    p_trn.add_argument("--max-latency-us", type=float, default=50.0, help="Max single-VM p95 us (default: 50.0)")
     p_trn.add_argument(
         "--export-lgb-json",
         type=Path,

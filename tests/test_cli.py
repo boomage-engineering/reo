@@ -8,9 +8,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import pytest
 
-from reo.cli import main
+from reo.cli import _load_jsonl, main
 from reo.collector import ALL_SCENARIOS, BENIGN_SCENARIOS, SandboxTrafficSimulator
 from reo.schema import EnforcementBand
 
@@ -220,3 +221,46 @@ def test_cli_bench_json_and_table(capsys: pytest.CaptureFixture[str]) -> None:
     table_out = capsys.readouterr().out
     assert "Reo Tier 1 CPU Latency Benchmark" in table_out
     assert "gbdt" in table_out
+
+
+def test_cli_jsonl_rejects_non_finite_constants_and_bounds(tmp_path: Path) -> None:
+    nan_path = tmp_path / "nan.jsonl"
+    nan_path.write_text('{"x": NaN}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Non-finite JSON constant"):
+        _load_jsonl(nan_path)
+
+    inf_path = tmp_path / "inf.jsonl"
+    inf_path.write_text('{"x": Infinity}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Non-finite JSON constant"):
+        _load_jsonl(inf_path)
+
+    big_line_path = tmp_path / "oversized_line.jsonl"
+    big_line_path.write_text('{"pad": "' + ("a" * 2048) + '"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="max_line_bytes"):
+        _load_jsonl(big_line_path, max_line_bytes=1024)
+
+    many_path = tmp_path / "many.jsonl"
+    many_path.write_text('{"a": 1}\n{"a": 2}\n{"a": 3}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="max_records"):
+        _load_jsonl(many_path, max_records=2)
+
+
+def test_cli_audit_and_train_validate_input_window_schema(tmp_path: Path) -> None:
+    bad_win_path = tmp_path / "bad_window.jsonl"
+    bad_win_path.write_text(
+        json.dumps({"window": {"envelope": {"vm_id": "vm-bad"}}, "label": 0}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(jsonschema.ValidationError):
+        main(["audit", "--input", str(bad_win_path), "--json"])
+
+    with pytest.raises(jsonschema.ValidationError):
+        main(["train", "--input", str(bad_win_path), "--json"])
+
+    nan_win_path = tmp_path / "nan_window.jsonl"
+    sim = SandboxTrafficSimulator(seed=13)
+    wins, _ = sim.generate_dataset(n_samples=2, abuse_ratio=0.0, seed=13)
+    raw_line = json.dumps(wins[0]).replace('"egress_pkt_len_median":', '"egress_pkt_len_median": NaN, "_orig":')
+    nan_win_path.write_text(raw_line + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Non-finite JSON constant"):
+        main(["audit", "--input", str(nan_win_path), "--json"])
