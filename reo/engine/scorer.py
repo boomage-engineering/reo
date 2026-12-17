@@ -13,10 +13,8 @@ while batch scoring uses LightGBM's vectorized C++ predictor (~1 us/window).
 
 from __future__ import annotations
 
-import base64
 import json
 import math
-import pickle
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,19 +23,20 @@ from typing import Any, Literal
 import lightgbm as lgb
 import numpy as np
 from sklearn.ensemble import IsolationForest
+from sklearn.tree import DecisionTreeRegressor
 
 from reo.engine.heuristics import BankEvaluation, HeuristicBank
-from reo.schema import (
-    TIER1_FAST_FEATURES,
-    TLS_CLUSTER_STATE_MAP,
-)
+from reo.schema import TIER1_FAST_FEATURES, TLS_CLUSTER_STATE_MAP
 
 ScorerMode = Literal["heuristic_only", "cold_start", "gbdt"]
 
 _VALID_MODES: frozenset[str] = frozenset({"heuristic_only", "cold_start", "gbdt"})
+_MISSING_TYPE_MAP: dict[str, int] = {"None": 0, "Zero": 1, "NaN": 2}
 
 
 def _clip01(val: float) -> float:
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite score/probability encountered: {val!r}")
     if val <= 0.0:
         return 0.0
     if val >= 1.0:
@@ -45,12 +44,15 @@ def _clip01(val: float) -> float:
     return val
 
 
-def _sigmoid(x: float) -> float:
-    if x >= 40.0:
+def _sigmoid(x: float, scale: float = 1.0) -> float:
+    if not math.isfinite(x):
+        raise ValueError(f"Non-finite logit encountered: {x!r}")
+    z = x * scale
+    if z >= 40.0:
         return 1.0
-    if x <= -40.0:
+    if z <= -40.0:
         return 0.0
-    return 1.0 / (1.0 + math.exp(-x))
+    return 1.0 / (1.0 + math.exp(-z))
 
 
 def _extract_fast_list(window: dict[str, Any]) -> list[float]:
@@ -86,15 +88,20 @@ def _extract_fast_list(window: dict[str, Any]) -> list[float]:
     ]
 
 
-# Compiled node tuple: (split_feature, threshold, default_left, left_node, right_node)
-# Leaf tuple: (None, None, None, leaf_value, None)
-_CompiledNode = tuple[int | None, float | None, bool | None, Any, Any]
+# Compiled node tuple: (split_feature, threshold, default_left, missing_type_code, left_node, right_node)
+# Leaf tuple: (None, None, None, None, leaf_value, None)
+_CompiledNode = tuple[int | None, float | None, bool | None, int | None, Any, Any]
 
 
 def _compile_lgb_node(node: dict[str, Any]) -> _CompiledNode | None:
     if "leaf_value" in node:
-        return (None, None, None, float(node["leaf_value"]), None)
+        if "leaf_coeff" in node:
+            return None
+        return (None, None, None, None, float(node["leaf_value"]), None)
     if node.get("decision_type", "<=") != "<=":
+        return None
+    mtype_str = str(node.get("missing_type", "None"))
+    if mtype_str not in _MISSING_TYPE_MAP:
         return None
     left = _compile_lgb_node(node["left_child"])
     right = _compile_lgb_node(node["right_child"])
@@ -104,16 +111,32 @@ def _compile_lgb_node(node: dict[str, Any]) -> _CompiledNode | None:
         int(node["split_feature"]),
         float(node["threshold"]),
         bool(node.get("default_left", True)),
+        _MISSING_TYPE_MAP[mtype_str],
         left,
         right,
     )
 
 
+def _parse_lgb_sigmoid_scale(objective: str) -> float | None:
+    parts = objective.strip().split()
+    if not parts or parts[0] != "binary":
+        return None
+    for part in parts[1:]:
+        if part.startswith("sigmoid:"):
+            try:
+                return float(part.split(":", 1)[1])
+            except ValueError:
+                return None
+    return 1.0
+
+
 def _compile_lgb_booster(booster: lgb.Booster) -> list[_CompiledNode] | None:
     dump = booster.dump_model()
-    if dump.get("objective", "").split()[0] != "binary":
+    if int(dump.get("num_class", 1)) != 1 or int(dump.get("num_tree_per_iteration", 1)) != 1:
         return None
     if dump.get("average_output", False):
+        return None
+    if _parse_lgb_sigmoid_scale(str(dump.get("objective", ""))) is None:
         return None
     compiled: list[_CompiledNode] = []
     for tree_info in dump.get("tree_info", []):
@@ -124,19 +147,95 @@ def _compile_lgb_booster(booster: lgb.Booster) -> list[_CompiledNode] | None:
     return compiled
 
 
-def _eval_compiled_trees(trees: list[_CompiledNode], x: list[float]) -> float:
+def _compile_lgb_booster_with_scale(
+    booster: lgb.Booster,
+) -> tuple[list[_CompiledNode], float] | None:
+    compiled = _compile_lgb_booster(booster)
+    if compiled is None:
+        return None
+    scale = _parse_lgb_sigmoid_scale(str(booster.dump_model().get("objective", "")))
+    if scale is None:
+        return None
+    return compiled, scale
+
+
+def _eval_compiled_trees(
+    trees: list[_CompiledNode],
+    x: list[float],
+    sigmoid_scale: float = 1.0,
+) -> float:
     raw = 0.0
-    for feat, thr, default_left, left, right in trees:
+    for feat, thr, default_left, mtype, left, right in trees:
         while feat is not None:
             val = x[feat]
-            if math.isnan(val):
-                feat, thr, default_left, left, right = left if default_left else right
-            elif val <= thr:  # type: ignore[operator]
-                feat, thr, default_left, left, right = left
+            is_na = math.isnan(val)
+            if mtype == 0:
+                go_left = (0.0 if is_na else val) <= thr  # type: ignore[operator]
+            elif mtype == 1:
+                go_left = bool(default_left) if (is_na or val == 0.0) else (val <= thr)  # type: ignore[operator]
             else:
-                feat, thr, default_left, left, right = right
+                go_left = bool(default_left) if is_na else (val <= thr)  # type: ignore[operator]
+            feat, thr, default_left, mtype, left, right = left if go_left else right
         raw += left
-    return _sigmoid(raw)
+    return _sigmoid(raw, scale=sigmoid_scale)
+
+
+def _if_avg_path_len(n: int) -> float:
+    if n <= 1:
+        return 0.0
+    if n == 2:
+        return 1.0
+    return 2.0 * (math.log(n - 1) + 0.57721566490153286) - 2.0 * (n - 1) / n
+
+
+def _serialize_isolation_forest(model: IsolationForest) -> dict[str, Any]:
+    trees_json: list[dict[str, Any]] = []
+    for est, feat_idx in zip(model.estimators_, model.estimators_features_):
+        if not isinstance(est, DecisionTreeRegressor):
+            raise TypeError(f"Unsupported IsolationForest estimator type: {type(est)!r}")
+        tr = est.tree_
+        trees_json.append(
+            {
+                "features": [int(feat_idx[f]) if f >= 0 else -1 for f in tr.feature.tolist()],
+                "children_left": [int(v) for v in tr.children_left.tolist()],
+                "children_right": [int(v) for v in tr.children_right.tolist()],
+                "threshold": [float(v) for v in tr.threshold.tolist()],
+                "n_node_samples": [int(v) for v in tr.n_node_samples.tolist()],
+            }
+        )
+    return {
+        "max_samples": int(model.max_samples_),
+        "offset": float(model.offset_),
+        "trees": trees_json,
+    }
+
+
+def _if_decision_from_json(if_payload: dict[str, Any], X: np.ndarray) -> np.ndarray:
+    trees = if_payload["trees"]
+    c_max = _if_avg_path_len(int(if_payload["max_samples"]))
+    offset = float(if_payload["offset"])
+    n_rows = X.shape[0]
+    depths = np.zeros(n_rows, dtype=np.float64)
+
+    for t in trees:
+        feats = t["features"]
+        c_left = t["children_left"]
+        c_right = t["children_right"]
+        thrs = t["threshold"]
+        n_samples = t["n_node_samples"]
+        for i in range(n_rows):
+            row = X[i]
+            node = 0
+            depth = 0
+            while c_left[node] != c_right[node]:
+                f = feats[node]
+                node = c_left[node] if row[f] <= thrs[node] else c_right[node]
+                depth += 1
+            depths[i] += depth + _if_avg_path_len(n_samples[node])
+
+    mean_depth = depths / float(len(trees))
+    scores = -(2.0 ** (-mean_depth / max(c_max, 1e-12)))
+    return scores - offset
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,12 +269,14 @@ class Tier1Scorer:
         self.gbdt_weight = float(gbdt_weight)
 
         self._if_model: IsolationForest | None = None
+        self._if_json: dict[str, Any] | None = None
         self._if_offset: float = 0.0
         self._if_scale: float = 0.15
 
         self._gbdt_classifier: lgb.LGBMClassifier | None = None
         self._gbdt_booster: lgb.Booster | None = None
         self._compiled_trees: list[_CompiledNode] | None = None
+        self._gbdt_sigmoid_scale: float = 1.0
 
     def fit_isolation_forest(
         self,
@@ -208,6 +309,7 @@ class Tier1Scorer:
         self._if_scale = max(std, 0.05)
         self._if_offset = 0.0
         self._if_model = model
+        self._if_json = _serialize_isolation_forest(model)
         if switch_mode:
             self.mode = "cold_start"
         return self
@@ -249,28 +351,43 @@ class Tier1Scorer:
         clf.fit(X_arr, y_arr)
         self._gbdt_classifier = clf
         self._gbdt_booster = clf.booster_
-        self._compiled_trees = _compile_lgb_booster(self._gbdt_booster)
+        compiled = _compile_lgb_booster_with_scale(self._gbdt_booster)
+        if compiled is not None:
+            self._compiled_trees, self._gbdt_sigmoid_scale = compiled
+        else:
+            self._compiled_trees = None
+            self._gbdt_sigmoid_scale = 1.0
         if switch_mode:
             self.mode = "gbdt"
         return self
 
     def _if_prob_single(self, x_list: list[float]) -> float:
-        if self._if_model is None:
-            return 0.0
         arr = np.asarray([x_list], dtype=np.float64)
-        dec = float(self._if_model.decision_function(arr)[0])
-        return _sigmoid(-(dec - self._if_offset) / self._if_scale)
+        if self._if_model is not None:
+            dec = float(self._if_model.decision_function(arr)[0])
+            return _sigmoid(-(dec - self._if_offset) / self._if_scale)
+        if self._if_json is not None:
+            dec = float(_if_decision_from_json(self._if_json, arr)[0])
+            return _sigmoid(-(dec - self._if_offset) / self._if_scale)
+        return 0.0
 
     def _if_prob_batch(self, X: np.ndarray) -> np.ndarray:
-        if self._if_model is None:
+        if self._if_model is not None:
+            dec = self._if_model.decision_function(X)
+        elif self._if_json is not None:
+            dec = _if_decision_from_json(self._if_json, X)
+        else:
             return np.zeros(X.shape[0], dtype=np.float64)
-        dec = self._if_model.decision_function(X)
         z = np.clip(-(dec - self._if_offset) / self._if_scale, -40.0, 40.0)
         return 1.0 / (1.0 + np.exp(-z))
 
     def _gbdt_prob_single(self, x_list: list[float]) -> float:
         if self._compiled_trees is not None:
-            return _eval_compiled_trees(self._compiled_trees, x_list)
+            return _eval_compiled_trees(
+                self._compiled_trees,
+                x_list,
+                sigmoid_scale=self._gbdt_sigmoid_scale,
+            )
         if self._gbdt_booster is not None:
             arr = np.asarray([x_list], dtype=np.float64)
             return float(self._gbdt_booster.predict(arr)[0])
@@ -282,11 +399,14 @@ class Tier1Scorer:
         preds = np.asarray(self._gbdt_booster.predict(X), dtype=np.float64)
         return np.clip(preds, 0.0, 1.0)
 
+    def _has_if(self) -> bool:
+        return self._if_model is not None or self._if_json is not None
+
     def _combine(self, h_risk: float, ml_p: float, active_mode: str) -> float:
         if active_mode == "heuristic_only":
             return _clip01(h_risk)
         if active_mode == "cold_start":
-            if self._if_model is None:
+            if not self._has_if():
                 return _clip01(h_risk)
             blended = self.if_weight * ml_p + (1.0 - self.if_weight) * h_risk
             # Preserve baseline safety fuses when heuristics clearly trigger.
@@ -316,7 +436,7 @@ class Tier1Scorer:
             else:
                 effective_mode = "heuristic_only"
         elif self.mode == "cold_start":
-            if self._if_model is not None:
+            if self._has_if():
                 ml_p = self._if_prob_single(_extract_fast_list(window))
             else:
                 effective_mode = "heuristic_only"
@@ -346,7 +466,7 @@ class Tier1Scorer:
         if self.mode == "gbdt" and self._gbdt_booster is not None:
             X = np.array([_extract_fast_list(w) for w in windows], dtype=np.float64)
             ml_probs = self._gbdt_prob_batch(X)
-        elif self.mode == "cold_start" and self._if_model is not None:
+        elif self.mode == "cold_start" and self._has_if():
             X = np.array([_extract_fast_list(w) for w in windows], dtype=np.float64)
             ml_probs = self._if_prob_batch(X)
         else:
@@ -373,10 +493,16 @@ class Tier1Scorer:
         return results
 
     def save(self, path: str | Path) -> Path:
-        """Persist scorer configuration, thresholds, and fitted ML artifacts to JSON."""
+        """Persist scorer configuration, thresholds, and fitted ML artifacts to pure JSON."""
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        if_payload = (
+            self._if_json
+            if self._if_json is not None
+            else (_serialize_isolation_forest(self._if_model) if self._if_model is not None else None)
+        )
         payload: dict[str, Any] = {
+            "format_version": "2.0",
             "mode": self.mode,
             "if_weight": self.if_weight,
             "gbdt_weight": self.gbdt_weight,
@@ -387,20 +513,21 @@ class Tier1Scorer:
             "gbdt_model_str": (
                 self._gbdt_booster.model_to_string() if self._gbdt_booster is not None else None
             ),
-            "if_model_b64": (
-                base64.b64encode(pickle.dumps(self._if_model)).decode("ascii")
-                if self._if_model is not None
-                else None
-            ),
+            "if_model_json": if_payload,
         }
         out_path.write_text(json.dumps(payload), encoding="utf-8")
         return out_path
 
     @classmethod
     def load(cls, path: str | Path) -> Tier1Scorer:
-        """Load a persisted Tier1Scorer artifact from JSON."""
+        """Load a persisted Tier1Scorer artifact from pure JSON (zero pickle)."""
         in_path = Path(path)
         payload = json.loads(in_path.read_text(encoding="utf-8"))
+        if "if_model_b64" in payload and payload["if_model_b64"] is not None:
+            raise ValueError(
+                "Legacy pickle-based if_model_b64 artifacts are disallowed for security; "
+                "re-export using pure-JSON Tier1Scorer.save()"
+            )
         bank = HeuristicBank()
         thresholds = payload.get("heuristic_thresholds", {})
         if thresholds:
@@ -421,10 +548,12 @@ class Tier1Scorer:
         if gbdt_str:
             booster = lgb.Booster(model_str=gbdt_str)
             scorer._gbdt_booster = booster
-            scorer._compiled_trees = _compile_lgb_booster(booster)
+            compiled = _compile_lgb_booster_with_scale(booster)
+            if compiled is not None:
+                scorer._compiled_trees, scorer._gbdt_sigmoid_scale = compiled
 
-        if_b64 = payload.get("if_model_b64")
-        if if_b64:
-            scorer._if_model = pickle.loads(base64.b64decode(if_b64.encode("ascii")))
+        if_json = payload.get("if_model_json")
+        if if_json is not None:
+            scorer._if_json = if_json
 
         return scorer

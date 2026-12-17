@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,10 +25,12 @@ _ALLOWED_BARRED_PATTERNS: frozenset[str] = frozenset(
 )
 
 _ESTABLISHED_AGES: frozenset[str] = frozenset({"7d_30d", "gt_30d"})
-_NEW_AGES: frozenset[str] = frozenset({"lt_1h", "1h_24h"})
+_ESTABLISHED_FREE_AGES: frozenset[str] = frozenset({"1d_7d", "7d_30d", "gt_30d"})
 
 
 def _clip01(val: float) -> float:
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite trust value encountered: {val!r}")
     if val <= 0.0:
         return 0.0
     if val >= 1.0:
@@ -37,7 +41,7 @@ def _clip01(val: float) -> float:
 def prior_from_tenant(tenant_context: dict[str, Any] | None) -> float:
     """Compute initial account-level trust prior T_0 from closed-enum tenant metadata.
 
-    - anonymous / free + <24h (or missing context): T_0 = 0.50
+    - anonymous / free + <24h (or missing/unknown context): T_0 = 0.50
     - free established (>=24h or >=11 clean windows) or pro/enterprise new: T_0 = 0.70
     - pro / enterprise established (>7d or >100 clean windows): T_0 = 0.85
     """
@@ -58,8 +62,8 @@ def prior_from_tenant(tenant_context: dict[str, Any] | None) -> float:
             return 0.70
         return 0.50
 
-    # plan == "free" (or unknown fallback)
-    if age not in _NEW_AGES or clean in {"11_100", "gt_100"}:
+    # plan == "free" (or unknown fallback): fail-closed on unknown age buckets
+    if age in _ESTABLISHED_FREE_AGES or clean in {"11_100", "gt_100"}:
         return 0.70
     return 0.50
 
@@ -142,21 +146,40 @@ class TrustUpdate:
 
 
 class TrustTracker:
-    """Maintains per-VM EMA Trust State ``T_t = alpha * T_{t-1} + (1 - alpha) * s_t``."""
+    """Maintains bounded per-VM asymmetric EMA Trust State ``T_t = alpha * T_{t-1} + (1 - alpha) * s_t``."""
 
     def __init__(
         self,
         scorer: Tier1Scorer | None = None,
         *,
         alpha: float = 0.70,
+        alpha_down: float | None = None,
+        alpha_up: float | None = None,
         severe_overflow_count: int = 3,
+        max_vms: int = 65536,
     ) -> None:
         if not 0.0 <= alpha <= 1.0:
             raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+        if max_vms <= 0:
+            raise ValueError(f"max_vms must be > 0, got {max_vms}")
         self.scorer = scorer or Tier1Scorer()
         self.alpha = float(alpha)
+        # Default asymmetric EMA: fast decay (0.50), slow recovery (0.90); honor explicit overrides.
+        self.alpha_down = (
+            float(alpha_down)
+            if alpha_down is not None
+            else (0.50 if abs(self.alpha - 0.70) < 1e-12 else self.alpha)
+        )
+        self.alpha_up = (
+            float(alpha_up)
+            if alpha_up is not None
+            else (0.90 if abs(self.alpha - 0.70) < 1e-12 else self.alpha)
+        )
+        if not (0.0 <= self.alpha_down <= 1.0 and 0.0 <= self.alpha_up <= 1.0):
+            raise ValueError("alpha_down and alpha_up must be in [0, 1]")
         self.severe_overflow_count = int(severe_overflow_count)
-        self._states: dict[str, TrustState] = {}
+        self.max_vms = int(max_vms)
+        self._states: OrderedDict[str, TrustState] = OrderedDict()
 
     def get_state(self, vm_id: str) -> TrustState | None:
         return self._states.get(vm_id)
@@ -177,7 +200,7 @@ class TrustTracker:
         *,
         mutate_window: bool = True,
     ) -> TrustUpdate:
-        """Score a TelemetryWindow (if needed), update EMA trust, and build realtime_verdict."""
+        """Score a TelemetryWindow (if needed), update asymmetric EMA trust, and build realtime_verdict."""
         vm_id = str(window["envelope"]["vm_id"])
         window_ms = int(window["envelope"]["window_start_ms"])
 
@@ -195,14 +218,21 @@ class TrustTracker:
             t_prev = state.trust_ema_tt
             windows_seen = state.windows_seen
 
-        t_t = _clip01(self.alpha * t_prev + (1.0 - self.alpha) * s_t)
-        band = band_from_trust(t_t)
+        eff_alpha = self.alpha_down if s_t < t_prev else (self.alpha_up if s_t > t_prev else self.alpha)
+        t_t_raw = _clip01(eff_alpha * t_prev + (1.0 - eff_alpha) * s_t)
 
         safety_fuse = _is_severe_leaky_bucket_overflow(
             window,
             scoring_result.heuristic_eval.results,
             severe_overflow_count=self.severe_overflow_count,
         )
+        if safety_fuse:
+            # Severe leaky-bucket overflow forces immediate Band 3+ demotion (T_t <= 0.40).
+            t_t_raw = min(t_t_raw, 0.40)
+
+        t_t = round(t_t_raw, 6)
+        band = band_from_trust(t_t)
+
         barred_patterns = _derive_barred_patterns(
             band,
             scoring_result.heuristic_eval.suggested_barred_patterns,
@@ -220,13 +250,16 @@ class TrustTracker:
             safety_fuse_tripped=safety_fuse,
             last_window_ms=window_ms,
         )
+        self._states.move_to_end(vm_id)
+        while len(self._states) > self.max_vms:
+            self._states.popitem(last=False)
 
         verdict: dict[str, Any] = {
             "enforcement_band": band.value,
             "trust_prior_t0": round(t_0, 6),
             "trust_instant_st": round(s_t, 6),
-            "trust_ema_tt": round(t_t, 6),
-            "ema_alpha": round(self.alpha, 6),
+            "trust_ema_tt": t_t,
+            "ema_alpha": round(eff_alpha, 6),
             "ml_abuse_prob": round(_clip01(scoring_result.p_abuse), 6),
             "tier2_escalated": tier2_escalated,
             "barred_patterns": barred_patterns,

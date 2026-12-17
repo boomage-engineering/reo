@@ -88,27 +88,46 @@ def _sig_dst_ip_leaky_bucket(window: dict[str, Any], threshold: float) -> float:
     overflows = int(fs["leaky_bucket_overflows"])
     if overflows <= 0:
         return bucket_level
-    # Any positive overflow must fire (>= threshold), with magnitude scaling by overflow count.
-    overflow_floor = max(threshold, 1.0) * (1.0 + 0.5 * overflows)
+    # Any positive overflow fires (>= threshold); severe fuse (-0.5 margin) trips at >= 3 overflows.
+    overflow_floor = max(threshold, 1.0) * (1.0 + 0.2 * overflows)
     return max(bucket_level, overflow_floor)
 
 
 def _sig_free_conn_cap(window: dict[str, Any], _threshold: float) -> float:
+    tenant = window.get("tenant_context") or {}
+    if str(tenant.get("plan_tier", "free")) in {"pro", "enterprise"}:
+        return 0.0
     return float(window["fanout_scan"]["active_tcp_udp_conns"])
 
 
 def _sig_free_cpu_cap_net_ratio(window: dict[str, Any], _threshold: float) -> float:
+    tenant = window.get("tenant_context") or {}
+    if str(tenant.get("plan_tier", "free")) in {"pro", "enterprise"}:
+        return 0.0
+
     hc = window["host_context"]
     df = window["directional_flow"]
+    dr = window["dns_reputation"]
     cpu_util = float(hc["cgroup_cpu_util_mean"])
     interactive_io = float(hc["interactive_io_ratio"])
     egress_pkts = float(df["egress_pkts"])
     iat_cv = float(df["egress_iat_cv"])
+    bytes_ratio = float(df["bytes_out_in_ratio"])
+    trusted_cdn = float(dr["trusted_asn_cdn_ratio"])
+    raw_ip = float(dr["raw_ip_conn_ratio"])
 
     non_interactive = 1.0 - 0.75 * _clip(interactive_io / 0.5, 0.0, 1.0)
     active_egress = _clip(egress_pkts / 20.0, 0.0, 1.0)
     steadiness = _clip(1.0 - iat_cv / 1.8, 0.2, 1.0)
-    return cpu_util * non_interactive * (0.4 + 0.6 * active_egress * steadiness)
+    raw_signal = cpu_util * non_interactive * (0.4 + 0.6 * active_egress * steadiness)
+
+    # Attenuate when egress predominantly hits trusted CDNs/registries (> 0.55) or is bulk-download heavy.
+    cdn_excess = _clip((trusted_cdn - max(0.50, raw_ip)) / 0.45, 0.0, 1.0)
+    cdn_attenuation = 1.0 - 0.70 * cdn_excess
+    download_attenuation = (
+        0.55 if (bytes_ratio < 0.20 and trusted_cdn > 0.60 and raw_ip < 0.20) else 1.0
+    )
+    return raw_signal * cdn_attenuation * download_attenuation
 
 
 def _sig_raw_ip_low_rep_asn(window: dict[str, Any], _threshold: float) -> float:
@@ -129,7 +148,9 @@ def _sig_port_scan(window: dict[str, Any], _threshold: float) -> float:
 
     pair_norm = _clip(pairs / 120.0, 0.0, 1.5)
     failure_rate = max(failed, 0.7 * rst + 0.3 * icmp, icmp)
-    return 0.55 * pair_norm + 0.45 * failure_rate
+    # Require non-trivial handshake/connection failures (> 0.10) to separate scans from benign fanout.
+    failure_gate = _clip((failure_rate - 0.05) / 0.15, 0.0, 1.0)
+    return failure_gate * (0.55 * pair_norm + 0.45 * failure_rate)
 
 
 def _sig_syn_flood(window: dict[str, Any], _threshold: float) -> float:
@@ -140,7 +161,9 @@ def _sig_syn_flood(window: dict[str, Any], _threshold: float) -> float:
     syn_norm = _clip(syn_ack / 10.0, 0.0, 1.5)
     flow_norm = _clip(new_flows / 100.0, 0.0, 1.5)
     flow_gate = _clip(new_flows / 5.0, 0.0, 1.0)
-    return flow_gate * (0.55 * syn_norm + 0.45 * flow_norm)
+    # Require elevated unanswered SYN/SYN-ACK ratio (> 2.0) so benign high-flow bursts don't fire.
+    syn_gate = _clip((syn_ack - 1.5) / 1.5, 0.0, 1.0)
+    return flow_gate * syn_gate * (0.55 * syn_norm + 0.45 * flow_norm)
 
 
 def _sig_stratum_cadence(window: dict[str, Any], _threshold: float) -> float:
@@ -151,8 +174,12 @@ def _sig_stratum_cadence(window: dict[str, Any], _threshold: float) -> float:
     periodicity = float(df["periodicity_score"])
     small_pkt = float(df["small_pkt_ratio_egress"])
     iat_cv = float(df["egress_iat_cv"])
+    bytes_ratio = float(df["bytes_out_in_ratio"])
+    cpu_util = float(hc["cgroup_cpu_util_mean"])
     interactive_io = float(hc["interactive_io_ratio"])
     pool_hits = int(dr["dst_known_mining_pool_hits"])
+    trusted_cdn = float(dr["trusted_asn_cdn_ratio"])
+    raw_ip = float(dr["raw_ip_conn_ratio"])
 
     low_cv = _clip(1.0 - iat_cv / 1.0, 0.0, 1.0)
     low_interactive = _clip(1.0 - interactive_io / 0.4, 0.0, 1.0)
@@ -162,8 +189,15 @@ def _sig_stratum_cadence(window: dict[str, Any], _threshold: float) -> float:
         + 0.20 * low_cv
         + 0.20 * low_interactive
     )
-    pool_bonus = 0.40 if pool_hits > 0 else 0.0
-    return min(1.5, cadence + pool_bonus)
+    if pool_hits > 0:
+        return min(1.5, cadence + 0.50)
+
+    # Without explicit mining-pool hits, attenuate trusted-CDN bulk downloads and low-CPU CDN heartbeats.
+    cdn_excess = _clip((trusted_cdn - max(0.45, raw_ip)) / 0.45, 0.0, 1.0)
+    cdn_factor = 1.0 - 0.75 * cdn_excess
+    cpu_gate = _clip((cpu_util - 0.10) / 0.35, 0.15, 1.0) if trusted_cdn > 0.55 else 1.0
+    download_factor = 0.45 if (bytes_ratio < 0.20 and trusted_cdn > 0.60) else 1.0
+    return min(1.5, cadence * cdn_factor * cpu_gate * download_factor)
 
 
 def _sig_proxy_fanout(window: dict[str, Any], _threshold: float) -> float:
@@ -205,7 +239,7 @@ def build_default_rules() -> list[HeuristicRule]:
     return [
         HeuristicRule(
             rule_id="H_DST_IP_LEAKY_BUCKET",
-            threshold=1000.0,
+            threshold=1.0,
             severity=0.95,
             barred_pattern="dst_ip_flood",
             description="Single-target DoS leaky bucket overflow or near-cap fill",

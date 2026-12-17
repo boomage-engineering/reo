@@ -118,9 +118,9 @@ class TLSFlowClusterer:
                 cat[str(k)] = str(v)
         return num, cat
 
-    def _transform_batch(
+    def _transform_batch_with_flags(
         self, flows: Sequence[TLSFlowVector | dict[str, Any]]
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, list[bool]]:
         n = len(flows)
         d_num = len(self._num_keys)
         d_cat = len(self._cat_tokens)
@@ -128,23 +128,43 @@ class TLSFlowClusterer:
 
         X_num = np.zeros((n, d_num), dtype=np.float64)
         X_cat = np.zeros((n, d_cat), dtype=np.float64)
+        oov_or_sparse: list[bool] = [False] * n
 
         for i, flow in enumerate(flows):
             num, cat = self._normalize_flow_input(flow)
+            missing_num = 0
             for j, key in enumerate(self._num_keys):
-                X_num[i, j] = float(num.get(key, self._num_mean[j]))
+                raw_val = num.get(key)
+                if raw_val is None or not math.isfinite(float(raw_val)):
+                    X_num[i, j] = self._num_mean[j]
+                    missing_num += 1
+                else:
+                    X_num[i, j] = float(raw_val)
+
+            has_oov_cat = False
             for c_key, c_val in cat.items():
                 idx = cat_index.get((str(c_key), str(c_val)))
                 if idx is not None:
                     X_cat[i, idx] = self._cat_tf_weights[idx]
+                else:
+                    has_oov_cat = True
+
+            if (d_num > 0 and (missing_num / float(d_num)) > 0.30) or has_oov_cat:
+                oov_or_sparse[i] = True
 
         if d_num > 0:
             X_num = (X_num - self._num_mean) / self._num_std
         if d_num > 0 and d_cat > 0:
-            return np.hstack([X_num, X_cat])
+            return np.hstack([X_num, X_cat]), oov_or_sparse
         if d_num > 0:
-            return X_num
-        return X_cat
+            return X_num, oov_or_sparse
+        return X_cat, oov_or_sparse
+
+    def _transform_batch(
+        self, flows: Sequence[TLSFlowVector | dict[str, Any]]
+    ) -> np.ndarray:
+        X, _ = self._transform_batch_with_flags(flows)
+        return X
 
     def fit(
         self,
@@ -166,11 +186,21 @@ class TLSFlowClusterer:
         n = len(parsed)
         if self._num_keys:
             raw_num = np.array(
-                [[float(num.get(k, 0.0)) for k in self._num_keys] for num, _ in parsed],
+                [
+                    [
+                        float(num[k])
+                        if (k in num and math.isfinite(float(num[k])))
+                        else math.nan
+                        for k in self._num_keys
+                    ]
+                    for num, _ in parsed
+                ],
                 dtype=np.float64,
             )
-            self._num_mean = np.mean(raw_num, axis=0)
-            self._num_std = np.maximum(np.std(raw_num, axis=0), 1e-6)
+            means = np.nanmean(raw_num, axis=0)
+            stds = np.nanstd(raw_num, axis=0)
+            self._num_mean = np.where(np.isnan(means), 0.0, means)
+            self._num_std = np.maximum(np.where(np.isnan(stds), 1.0, stds), 1e-6)
         else:
             self._num_mean = np.empty(0, dtype=np.float64)
             self._num_std = np.empty(0, dtype=np.float64)
@@ -267,19 +297,38 @@ class TLSFlowClusterer:
                 for _ in flows
             ]
 
-        X = self._transform_batch(flows)
+        X, oov_or_sparse = self._transform_batch_with_flags(flows)
         cids = list(self._clusters.keys())
         centroids = np.vstack([self._clusters[c].centroid for c in cids])
+        radii = np.array([max(self._clusters[c].radius, 1e-6) for c in cids], dtype=np.float64)
 
         decisions: list[TLSClusterDecision] = []
-        for row in X:
+        for idx, row in enumerate(X):
             dists = np.linalg.norm(centroids - row, axis=1)
-            best_pos = int(np.argmin(dists))
-            best_cid = cids[best_pos]
-            best_dist = float(dists[best_pos])
-            stats = self._clusters[best_cid]
-            if best_dist <= stats.radius:
-                conf = max(0.0, min(1.0, 1.0 - 0.5 * (best_dist / max(stats.radius, 1e-6))))
+            norm_dists = dists / radii
+            if oov_or_sparse[idx]:
+                best_pos = int(np.argmin(norm_dists))
+                best_dist = float(dists[best_pos])
+                stats = self._clusters[cids[best_pos]]
+                decisions.append(
+                    TLSClusterDecision(
+                        state="novel_outlier",
+                        cluster_id=-1,
+                        distance=best_dist if math.isfinite(best_dist) else math.inf,
+                        radius=stats.radius,
+                        confidence=0.85,
+                    )
+                )
+                continue
+            within_mask = norm_dists <= 1.0
+            if np.any(within_mask):
+                cand_indices = np.flatnonzero(within_mask)
+                best_pos = int(cand_indices[int(np.argmin(norm_dists[cand_indices]))])
+                best_cid = cids[best_pos]
+                best_dist = float(dists[best_pos])
+                stats = self._clusters[best_cid]
+                ratio = best_dist / max(stats.radius, 1e-6)
+                conf = max(0.0, min(1.0, 1.0 - 0.5 * ratio))
                 decisions.append(
                     TLSClusterDecision(
                         state=stats.state,
@@ -290,8 +339,14 @@ class TLSFlowClusterer:
                     )
                 )
             else:
-                margin = (best_dist - stats.radius) / max(stats.radius, 1e-6)
-                conf = min(1.0, 0.6 + 0.4 * min(margin, 1.0))
+                best_pos = int(np.argmin(norm_dists))
+                best_dist = float(dists[best_pos])
+                stats = self._clusters[cids[best_pos]]
+                if not math.isfinite(best_dist):
+                    conf = 1.0
+                else:
+                    margin = (best_dist - stats.radius) / max(stats.radius, 1e-6)
+                    conf = min(1.0, 0.6 + 0.4 * min(max(margin, 0.0), 1.0))
                 decisions.append(
                     TLSClusterDecision(
                         state="novel_outlier",
@@ -529,32 +584,48 @@ class Tier2Escalator:
                 and (len(triggered) >= 1 or tls_state == "novel_outlier")
             )
         )
-        # Confirmed benign if process snapshot is clean, TLS is known_benign, and no DNS anomaly
+        net_clean = (
+            float(dr["raw_ip_conn_ratio"]) < 0.30
+            and float(dr["dst_reputation_bad_ratio"]) < 0.10
+            and int(dr["dst_known_mining_pool_hits"]) == 0
+        )
+
+        # Confirmed benign only if BOTH TLS is known_benign AND host/network signals confirm benign
         if (
             not proc_snapshot.suspicious_processes
             and tls_state == "known_benign"
             and not dns_entropy_alert
             and not triggered
+            and net_clean
         ):
             confirmed_abuse = False
             inferred_cat = AbuseCategory.BENIGN
+            verdict_status = "confirmed_benign"
         else:
             confirmed_abuse = bool(has_strong_signal)
-            if not confirmed_abuse:
+            if confirmed_abuse:
+                verdict_status = "confirmed_abuse"
+            else:
                 inferred_cat = AbuseCategory.BENIGN
+                verdict_status = "unconfirmed"
 
         confidence = 0.95 if (proc_snapshot.suspicious_processes or tls_state == "known_malicious") else 0.85
-        gold_label = {
-            "vm_id": vm_id,
-            "window": copy.deepcopy(window),
-            "y": 1 if confirmed_abuse else 0,
-            "abuse_category": inferred_cat.value,
-            "confidence": confidence,
-            "source": "tier2_escalation",
-        }
+        # Never emit y=0 gold labels from absence of hardcoded process names when signals are unconfirmed
+        if confirmed_abuse or verdict_status == "confirmed_benign":
+            gold_label: dict[str, Any] | None = {
+                "vm_id": vm_id,
+                "window": copy.deepcopy(window),
+                "y": 1 if confirmed_abuse else 0,
+                "abuse_category": inferred_cat.value,
+                "confidence": confidence,
+                "source": "tier2_escalation",
+            }
+        else:
+            gold_label = None
 
         evidence = {
             "skipped": False,
+            "verdict_status": verdict_status,
             "tls_cluster_state": tls_state,
             "tls_flows_inspected": len(tls_decisions),
             "tls_cluster_ids": [d.cluster_id for d in tls_decisions],
