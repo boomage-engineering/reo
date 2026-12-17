@@ -7,6 +7,7 @@ schemas/telemetry_window.schema.json in < 100 us per window.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,11 +35,13 @@ class TenantMetadata:
 
 
 def _clamp01(x: float) -> float:
+    if not math.isfinite(x):
+        return 0.0
     if x < 0.0:
         return 0.0
     if x > 1.0:
         return 1.0
-    return x
+    return float(x)
 
 
 class SketchPoller:
@@ -103,8 +106,8 @@ class SketchPoller:
         tls_flows = sketch.tls_flow_count
         if tls_flows > 0:
             tls_nonstd_ratio = _clamp01(sketch.tls_nonstandard_port_cnt / tls_flows)
-            tls_cipher_mean = sketch.tls_cipher_suite_sum / tls_flows
-            tls_ext_mean = sketch.tls_ext_count_sum / tls_flows
+            tls_cipher_mean = (sketch.tls_cipher_suite_sum / sketch._tls_cipher_cnt) if sketch._tls_cipher_cnt > 0 else 0.0
+            tls_ext_mean = (sketch.tls_ext_count_sum / sketch._tls_ext_cnt) if sketch._tls_ext_cnt > 0 else 0.0
             tls_self_signed = _clamp01(sketch.tls_self_signed_cnt / tls_flows)
         else:
             tls_nonstd_ratio = 0.0

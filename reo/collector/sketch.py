@@ -1,11 +1,14 @@
 """Tier 0 in-kernel eBPF sketch mirror, HyperLogLog, leaky bucket, DNS cache, and ASN reputation.
 
-Mirrors the fixed-size O(1) per-packet structures defined in ARCHITECTURE.md (§3.1):
+Mirrors the fixed-size O(1) per-packet structures defined in ARCHITECTURE.md (§3.1)
+and bpf/reo_common.h / bpf/reo_sketch_math.h:
 - Zero raw packet storage in VMSketch (all counters/histograms/HLLs update in O(1)).
-- 64-register 4-bit HyperLogLog packed into 32 bytes for unique (dst_ip, dst_port).
+- Wire-compatible 64-register 4-bit HyperLogLog packed into 32 bytes for (dst_ip, dst_port).
 - Bounded LRU per-(vm_id, dst_ip) lazy-decay leaky bucket.
-- Bounded LRU DNS-proxy TTL cache for O(1) DNS-to-IP correlation.
+- Bounded LRU DNS-proxy TTL cache & per-VM stats for O(1) DNS-to-IP correlation.
 - Destination ASN reputation table classifying ASNs into 4 closed tiers.
+- Note: VMSketch computes egress-only Welford IAT to populate TelemetryWindow's
+  egress_iat_* fields (whereas BPF tracks all-packet EWMA IAT in-kernel).
 """
 
 from __future__ import annotations
@@ -102,26 +105,26 @@ def _splitmix64(x: int) -> int:
 
 
 @lru_cache(maxsize=8192)
-def _parse_ipv4_ints(ip: str) -> tuple[int, int]:
-    """Parse IPv4 string to (uint32_ip, uint24_subnet); falls back to stable hash for IPv6/other."""
+def _parse_ipv4_ints(ip: str) -> tuple[int, int, int]:
+    """Parse IPv4 string to (host_u32, subnet24_u24, nbo_le_u32); falls back to FNV-1a."""
     parts = ip.split(".")
     if len(parts) == 4:
         try:
             a, b, c, d = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
             if 0 <= a <= 255 and 0 <= b <= 255 and 0 <= c <= 255 and 0 <= d <= 255:
-                ip_int = (a << 24) | (b << 16) | (c << 8) | d
-                return ip_int, ip_int >> 8
+                ip_host = (a << 24) | (b << 16) | (c << 8) | d
+                ip_nbo_le = (d << 24) | (c << 16) | (b << 8) | a
+                return ip_host, ip_host >> 8, ip_nbo_le
         except ValueError:
             pass
-    # Deterministic FNV-1a 32-bit fallback for non-IPv4 strings
     h = 2166136261
     for ch in ip.encode("utf-8", errors="ignore"):
         h = ((h ^ ch) * 16777619) & 0xFFFFFFFF
-    return h, h >> 8
+    return h, h >> 8, h
 
 
 class HyperLogLog64:
-    """64-register 4-bit HyperLogLog packed into 32 bytes (mirrors BPF hll_dst_ip_port[32])."""
+    """64-register 4-bit HyperLogLog packed into 32 bytes (wire-identical to bpf/reo_sketch_math.h)."""
 
     NUM_REGISTERS = 64
     NUM_BYTES = 32
@@ -152,12 +155,26 @@ class HyperLogLog64:
             self._buf[b_idx] = (cur & 0xF0) | val
 
     def add_int(self, key: int) -> None:
+        """Update HLL using exact BPF reo_hll_update bit extraction (idx = h & 63, trailing-zero rho)."""
         h = _splitmix64(key)
-        idx = h >> 58  # Top 6 bits -> [0, 63]
-        w = h & ((1 << 58) - 1)
-        rho = 59 if w == 0 else (59 - w.bit_length())
-        if rho > 15:
+        idx = h & 63
+        v = (h >> 6) & 0xFFFFFFFF
+        if (v & 0x3FFF) == 0:
             rho = 15
+        else:
+            rho = 1
+            if (v & 0x00FF) == 0:
+                rho += 8
+                v >>= 8
+            if (v & 0x000F) == 0:
+                rho += 4
+                v >>= 4
+            if (v & 0x0003) == 0:
+                rho += 2
+                v >>= 2
+            if (v & 0x0001) == 0:
+                rho += 1
+
         b_idx = idx >> 1
         cur_byte = self._buf[b_idx]
         if idx & 1:
@@ -170,8 +187,9 @@ class HyperLogLog64:
                 self._buf[b_idx] = (cur_byte & 0xF0) | rho
 
     def add_ip_port(self, ip: str, port: int) -> None:
-        ip_int, _ = _parse_ipv4_ints(ip)
-        self.add_int((ip_int << 16) | (port & 0xFFFF))
+        """Hash (__be32 dst_ip, __u16 dst_port) identically to BPF reo_hash_ip_port."""
+        _, _, ip_nbo_le = _parse_ipv4_ints(ip)
+        self.add_int(ip_nbo_le | ((port & 0xFFFF) << 32))
 
     def count(self) -> int:
         z = 0.0
@@ -202,22 +220,48 @@ class _BucketEntry:
 
 
 class LeakyBucketTracker:
-    """Bounded LRU per-(vm_id, dst_ip) lazy-decay leaky bucket (mirrors BPF LRU_HASH)."""
+    """Per-VM isolated bounded LRU (vm_id, dst_ip) lazy-decay leaky bucket.
+
+    Enforces both per-VM cap (`max_entries_per_vm`, defaulting to `max_entries`)
+    and global `max_entries` using fair-share largest-VM eviction so one noisy VM
+    spraying IPs cannot evict a quiet neighbor VM's leaky-bucket entries.
+    """
 
     def __init__(
         self,
-        threshold: float = 200.0,
-        decay_rate_per_sec: float = 20.0,
+        threshold: float = 256.0,
+        decay_rate_per_sec: float = 64.0,
         max_entries: int = 4096,
+        max_entries_per_vm: int | None = None,
+        max_vms: int = 4096,
     ) -> None:
         if threshold <= 0:
             raise ValueError("threshold must be positive")
         if decay_rate_per_sec < 0:
             raise ValueError("decay_rate_per_sec must be non-negative")
+        if max_entries <= 0:
+            raise ValueError("max_entries must be positive")
+        if max_vms <= 0:
+            raise ValueError("max_vms must be positive")
         self.threshold = float(threshold)
         self.decay_rate_per_sec = float(decay_rate_per_sec)
         self.max_entries = int(max_entries)
-        self._buckets: OrderedDict[tuple[str, str], _BucketEntry] = OrderedDict()
+        self.max_vms = int(max_vms)
+        per_vm = self.max_entries if max_entries_per_vm is None else int(max_entries_per_vm)
+        if per_vm <= 0:
+            raise ValueError("max_entries_per_vm must be positive")
+        self.max_entries_per_vm = per_vm
+        self._vm_buckets: OrderedDict[str, OrderedDict[str, _BucketEntry]] = OrderedDict()
+        self._total_entries: int = 0
+
+    def _evict_from_largest_vm(self) -> None:
+        largest_vm = max(self._vm_buckets, key=lambda vid: len(self._vm_buckets[vid]))
+        lmap = self._vm_buckets[largest_vm]
+        if lmap:
+            lmap.popitem(last=False)
+            self._total_entries -= 1
+            if not lmap:
+                del self._vm_buckets[largest_vm]
 
     def update(
         self,
@@ -227,15 +271,31 @@ class LeakyBucketTracker:
         tokens: float = 1.0,
     ) -> tuple[float, bool]:
         """Apply lazy time decay, add tokens, and return (normalized_level, overflowed)."""
-        key = (vm_id, dst_ip)
-        entry = self._buckets.get(key)
+        vm_map = self._vm_buckets.get(vm_id)
+        if vm_map is None:
+            if len(self._vm_buckets) >= self.max_vms:
+                _, evicted_map = self._vm_buckets.popitem(last=False)
+                self._total_entries -= len(evicted_map)
+            vm_map = OrderedDict()
+            self._vm_buckets[vm_id] = vm_map
+        else:
+            self._vm_buckets.move_to_end(vm_id)
+
+        entry = vm_map.get(dst_ip)
         if entry is None:
             new_tokens = float(tokens)
-            if len(self._buckets) >= self.max_entries:
-                self._buckets.popitem(last=False)
-            self._buckets[key] = _BucketEntry(tokens=min(new_tokens, self.threshold * 2.0), last_ts_ns=now_ns)
+            if len(vm_map) >= self.max_entries_per_vm:
+                vm_map.popitem(last=False)
+                self._total_entries -= 1
+            elif self._total_entries >= self.max_entries:
+                self._evict_from_largest_vm()
+                if vm_id not in self._vm_buckets:
+                    vm_map = OrderedDict()
+                    self._vm_buckets[vm_id] = vm_map
+            vm_map[dst_ip] = _BucketEntry(tokens=min(new_tokens, self.threshold * 2.0), last_ts_ns=now_ns)
+            self._total_entries += 1
         else:
-            self._buckets.move_to_end(key)
+            vm_map.move_to_end(dst_ip)
             elapsed_s = max(0.0, (now_ns - entry.last_ts_ns) * 1e-9)
             decayed = max(0.0, entry.tokens - elapsed_s * self.decay_rate_per_sec)
             new_tokens = decayed + float(tokens)
@@ -248,7 +308,10 @@ class LeakyBucketTracker:
 
     def peek_level(self, vm_id: str, dst_ip: str, now_ns: int) -> float:
         """Return lazy-decayed normalized level without modifying state."""
-        entry = self._buckets.get((vm_id, dst_ip))
+        vm_map = self._vm_buckets.get(vm_id)
+        if vm_map is None:
+            return 0.0
+        entry = vm_map.get(dst_ip)
         if entry is None:
             return 0.0
         elapsed_s = max(0.0, (now_ns - entry.last_ts_ns) * 1e-9)
@@ -256,12 +319,12 @@ class LeakyBucketTracker:
         return decayed / self.threshold
 
     def clear_vm(self, vm_id: str) -> None:
-        to_del = [k for k in self._buckets if k[0] == vm_id]
-        for k in to_del:
-            del self._buckets[k]
+        vm_map = self._vm_buckets.pop(vm_id, None)
+        if vm_map is not None:
+            self._total_entries -= len(vm_map)
 
     def __len__(self) -> int:
-        return len(self._buckets)
+        return self._total_entries
 
 
 @dataclass
@@ -277,13 +340,40 @@ class _VM_DNSStats:
 
 
 class DNSProxyCache:
-    """Bounded LRU DNS-proxy TTL cache for O(1) DNS-to-IP correlation."""
+    """Per-VM isolated bounded LRU DNS-proxy TTL cache and bounded per-VM DNS stats."""
 
-    def __init__(self, max_entries: int = 8192, default_ttl_ns: int = 300_000_000_000) -> None:
+    def __init__(
+        self,
+        max_entries: int = 8192,
+        default_ttl_ns: int = 300_000_000_000,
+        max_vms: int = 4096,
+        max_entries_per_vm: int | None = None,
+    ) -> None:
+        if max_entries <= 0:
+            raise ValueError("max_entries must be positive")
+        if max_vms <= 0:
+            raise ValueError("max_vms must be positive")
         self.max_entries = int(max_entries)
+        self.max_vms = int(max_vms)
+        per_vm = self.max_entries if max_entries_per_vm is None else int(max_entries_per_vm)
+        if per_vm <= 0:
+            raise ValueError("max_entries_per_vm must be positive")
+        self.max_entries_per_vm = per_vm
         self.default_ttl_ns = int(default_ttl_ns)
-        self._entries: OrderedDict[tuple[str, str], _DNSEntry] = OrderedDict()
-        self._vm_stats: dict[str, _VM_DNSStats] = {}
+        self._vm_entries: OrderedDict[str, OrderedDict[str, _DNSEntry]] = OrderedDict()
+        self._vm_stats: OrderedDict[str, _VM_DNSStats] = OrderedDict()
+        self._total_entries: int = 0
+
+    def _evict_from_largest_vm(self) -> None:
+        if not self._vm_entries:
+            return
+        largest_vm = max(self._vm_entries, key=lambda vid: len(self._vm_entries[vid]))
+        lmap = self._vm_entries[largest_vm]
+        if lmap:
+            lmap.popitem(last=False)
+            self._total_entries -= 1
+            if not lmap:
+                del self._vm_entries[largest_vm]
 
     def record_resolution(
         self,
@@ -298,8 +388,16 @@ class DNSProxyCache:
         """Record a DNS query/response from the sandbox DNS proxy."""
         stats = self._vm_stats.get(vm_id)
         if stats is None:
+            if len(self._vm_stats) >= self.max_vms:
+                evicted_vm, _ = self._vm_stats.popitem(last=False)
+                evicted_entries = self._vm_entries.pop(evicted_vm, None)
+                if evicted_entries is not None:
+                    self._total_entries -= len(evicted_entries)
             stats = _VM_DNSStats()
             self._vm_stats[vm_id] = stats
+        else:
+            self._vm_stats.move_to_end(vm_id)
+
         stats.queries += 1
         if nxdomain:
             stats.nxdomain += 1
@@ -308,26 +406,43 @@ class DNSProxyCache:
 
         if resolved_ip and not nxdomain:
             ttl = self.default_ttl_ns if ttl_ns is None else int(ttl_ns)
-            key = (vm_id, resolved_ip)
             expires_ns = now_ns + max(0, ttl)
-            if key in self._entries:
-                self._entries.move_to_end(key)
-                self._entries[key].expires_ns = max(self._entries[key].expires_ns, expires_ns)
+            vm_map = self._vm_entries.get(vm_id)
+            if vm_map is None:
+                vm_map = OrderedDict()
+                self._vm_entries[vm_id] = vm_map
             else:
-                if len(self._entries) >= self.max_entries:
-                    self._entries.popitem(last=False)
-                self._entries[key] = _DNSEntry(expires_ns=expires_ns)
+                self._vm_entries.move_to_end(vm_id)
+
+            if resolved_ip in vm_map:
+                vm_map.move_to_end(resolved_ip)
+                vm_map[resolved_ip].expires_ns = max(vm_map[resolved_ip].expires_ns, expires_ns)
+            else:
+                if len(vm_map) >= self.max_entries_per_vm:
+                    vm_map.popitem(last=False)
+                    self._total_entries -= 1
+                elif self._total_entries >= self.max_entries:
+                    self._evict_from_largest_vm()
+                    if vm_id not in self._vm_entries:
+                        vm_map = OrderedDict()
+                        self._vm_entries[vm_id] = vm_map
+                vm_map[resolved_ip] = _DNSEntry(expires_ns=expires_ns)
+                self._total_entries += 1
 
     def is_resolved(self, vm_id: str, dst_ip: str, now_ns: int) -> bool:
         """Check whether dst_ip was resolved by DNS for vm_id within TTL."""
-        key = (vm_id, dst_ip)
-        entry = self._entries.get(key)
+        vm_map = self._vm_entries.get(vm_id)
+        if vm_map is None:
+            return False
+        entry = vm_map.get(dst_ip)
         if entry is None:
             return False
         if now_ns > entry.expires_ns:
-            del self._entries[key]
+            del vm_map[dst_ip]
+            self._total_entries -= 1
             return False
-        self._entries.move_to_end(key)
+        vm_map.move_to_end(dst_ip)
+        self._vm_entries.move_to_end(vm_id)
         return True
 
     def get_vm_stats(self, vm_id: str, *, reset: bool = False) -> tuple[int, int, int]:
@@ -335,6 +450,7 @@ class DNSProxyCache:
         stats = self._vm_stats.get(vm_id)
         if stats is None:
             return 0, 0, 0
+        self._vm_stats.move_to_end(vm_id)
         out = (stats.queries, stats.nxdomain, stats.high_entropy_labels)
         if reset:
             stats.queries = 0
@@ -342,8 +458,14 @@ class DNSProxyCache:
             stats.high_entropy_labels = 0
         return out
 
+    def clear_vm(self, vm_id: str) -> None:
+        self._vm_stats.pop(vm_id, None)
+        vm_map = self._vm_entries.pop(vm_id, None)
+        if vm_map is not None:
+            self._total_entries -= len(vm_map)
+
     def __len__(self) -> int:
-        return len(self._entries)
+        return self._total_entries
 
 
 class _FixedBinHistogram:
@@ -446,13 +568,12 @@ class VMSketch:
     """Python mirror of Tier 0 in-kernel `vm_sketch` updated in O(1) per packet.
 
     Stores zero raw packets. Maintains fixed-memory exponentially decayed counters,
-    Welford/EWMA directional flow stats, 64-register 4-bit HyperLogLogs, a bounded
+    Welford/EWMA egress flow stats, 64-register 4-bit HyperLogLogs, a bounded
     port-entropy table, and integrates with LeakyBucketTracker, DNSProxyCache, and
     ASNReputationTable.
     """
 
     SMALL_PKT_THRESHOLD = 100
-    EWMA_ALPHA = 0.25  # smoothing factor for packet-level / time-decayed summaries
     MAX_CAPPED_ASNS = 64
 
     def __init__(
@@ -484,7 +605,7 @@ class VMSketch:
         self.small_egress_pkts_ewma: float = 0.0
         self._last_ewma_ts_ns: int | None = None
 
-        # Directional pkt_len and IAT streaming statistics (O(1) space)
+        # Directional pkt_len and egress IAT streaming statistics (O(1) space)
         self._egress_len_hist = _FixedBinHistogram(_PKT_LEN_EDGES)
         self._ingress_len_hist = _FixedBinHistogram(_PKT_LEN_EDGES)
         self._egress_len_mean: float = 0.0
@@ -512,6 +633,7 @@ class VMSketch:
         self.icmp_unreach_cnt: int = 0
         self.new_flow_cnt: int = 0
         self.active_tcp_udp_conns: int = 0
+        self.dropped_pkts: int = 0
 
         # Leaky bucket & DNS-to-IP & ASN reputation
         self.max_dst_ip_bucket_level: float = 0.0
@@ -533,7 +655,9 @@ class VMSketch:
         self.tls_flow_count: int = 0
         self.tls_nonstandard_port_cnt: int = 0
         self.tls_cipher_suite_sum: float = 0.0
+        self._tls_cipher_cnt: int = 0
         self.tls_ext_count_sum: float = 0.0
+        self._tls_ext_cnt: int = 0
         self.tls_self_signed_cnt: int = 0
         self._tls_app_len_hist = _FixedBinHistogram(_PKT_LEN_EDGES)
         self.tls_upstream_records: int = 0
@@ -572,6 +696,9 @@ class VMSketch:
         self._decay_ewma(ts)
         pkt_len = max(0, int(event.pkt_len))
 
+        if event.is_icmp_unreach:
+            self.icmp_unreach_cnt += 1
+
         if event.direction == "egress":
             self.egress_pkts += 1
             self.egress_bytes += pkt_len
@@ -596,13 +723,13 @@ class VMSketch:
             if self._last_egress_ts_ns is None or ts >= self._last_egress_ts_ns:
                 self._last_egress_ts_ns = ts
 
-            # Cardinality HLL updates (O(1))
-            ip_int, subnet24 = _parse_ipv4_ints(event.dst_ip)
+            # Wire-compatible Cardinality HLL updates (O(1))
+            _, subnet24, ip_nbo_le = _parse_ipv4_ints(event.dst_ip)
             port = event.dst_port & 0xFFFF
-            self.hll_dst_ips.add_int(ip_int)
+            self.hll_dst_ips.add_int(ip_nbo_le)
             self.hll_dst_subnets.add_int(subnet24)
-            self.hll_dst_ports.add_int(port)
-            self.hll_dst_ip_port.add_int((ip_int << 16) | port)
+            self.hll_dst_ports.add_int(port << 32)
+            self.hll_dst_ip_port.add_int(ip_nbo_le | (port << 32))
 
             # Bounded O(1) port histogram for entropy
             self._port_bins[_splitmix64(port) & 63] += 1
@@ -614,13 +741,16 @@ class VMSketch:
                 self.max_dst_ip_bucket_level = bucket_level
             if overflowed:
                 self.leaky_bucket_overflows += 1
+                self.dropped_pkts += 1
 
-            # DNS-to-IP correlation & ASN reputation (packet fallback + flow-level)
-            is_dns_ok = self.dns_cache.is_resolved(self.vm_id, event.dst_ip, ts)
-            if is_dns_ok:
-                self._dns_preceded_pkts += 1
-            else:
-                self._raw_ip_pkts += 1
+            # DNS-to-IP correlation (skip port 53 resolver queries, matching BPF)
+            is_dns_ok = False
+            if port != 53:
+                is_dns_ok = self.dns_cache.is_resolved(self.vm_id, event.dst_ip, ts)
+                if is_dns_ok:
+                    self._dns_preceded_pkts += 1
+                else:
+                    self._raw_ip_pkts += 1
 
             asn_tier: ASNReputationTier | None = None
             if event.dst_asn > 0:
@@ -636,14 +766,15 @@ class VMSketch:
                     self._bad_asn_pkts += 1
                     self._mining_pool_pkt_hits += 1
 
-            if event.is_new_flow or event.is_syn:
+            is_new_conn = event.is_new_flow or (event.is_syn and not event.is_rst)
+            if is_new_conn:
                 self.new_flow_cnt += 1
-                if event.is_new_flow:
-                    self.active_tcp_udp_conns += 1
-                if is_dns_ok:
-                    self.dns_preceded_conns += 1
-                else:
-                    self.raw_ip_conns += 1
+                self.active_tcp_udp_conns += 1
+                if port != 53:
+                    if is_dns_ok:
+                        self.dns_preceded_conns += 1
+                    else:
+                        self.raw_ip_conns += 1
 
                 if asn_tier is not None:
                     self._asn_classified_total += 1
@@ -657,6 +788,10 @@ class VMSketch:
 
             if event.is_syn:
                 self.syn_cnt += 1
+            if event.is_syn_ack:
+                self.syn_ack_cnt += 1
+            if event.is_rst:
+                self.rst_cnt += 1
 
             if event.is_tls:
                 if event.is_new_flow:
@@ -665,8 +800,10 @@ class VMSketch:
                         self.tls_nonstandard_port_cnt += 1
                     if event.tls_cipher_suite > 0:
                         self.tls_cipher_suite_sum += float(event.tls_cipher_suite)
+                        self._tls_cipher_cnt += 1
                     if event.tls_ext_count > 0:
                         self.tls_ext_count_sum += float(event.tls_ext_count)
+                        self._tls_ext_cnt += 1
                     if event.tls_self_signed:
                         self.tls_self_signed_cnt += 1
                 self.tls_upstream_records += 1
@@ -686,8 +823,6 @@ class VMSketch:
                 self.syn_ack_cnt += 1
             if event.is_rst:
                 self.rst_cnt += 1
-            if event.is_icmp_unreach:
-                self.icmp_unreach_cnt += 1
             if event.is_tls:
                 self.tls_downstream_records += 1
         else:
@@ -725,6 +860,7 @@ class VMSketch:
         self.rst_cnt = 0
         self.icmp_unreach_cnt = 0
         self.new_flow_cnt = 0
+        self.dropped_pkts = 0
         self.max_dst_ip_bucket_level = 0.0
         self.leaky_bucket_overflows = 0
         self.dns_preceded_conns = 0
@@ -742,7 +878,9 @@ class VMSketch:
         self.tls_flow_count = 0
         self.tls_nonstandard_port_cnt = 0
         self.tls_cipher_suite_sum = 0.0
+        self._tls_cipher_cnt = 0
         self.tls_ext_count_sum = 0.0
+        self._tls_ext_cnt = 0
         self.tls_self_signed_cnt = 0
         self._tls_app_len_hist.reset()
         self.tls_upstream_records = 0

@@ -10,7 +10,8 @@ Generates labeled TelemetryWindow datasets and multi-window VM trajectories acro
 
 Strictly enforces zero identifier leakage: vm_id, host_id, and window_start_ms
 are completely independent of ground-truth labels, and no single behavioral
-feature leaks the label trivially (L*(f) < 0.85 across all features).
+feature leaks the label trivially (L*(f) < 0.85 across all features, even at
+balanced 50/50 class ratios).
 """
 
 from __future__ import annotations
@@ -84,6 +85,26 @@ def _clip(val: float, lo: float, hi: float) -> float:
     return float(max(lo, min(hi, val)))
 
 
+def _sample_tls_cipher(rng: np.random.Generator, *, prefer_modern: bool) -> float:
+    """Sample overlapping mixed TLS 1.3 (4865/4866) & TLS 1.2 (49199/49200) cipher suites."""
+    if prefer_modern:
+        base = float(rng.choice([4865.0, 4866.0, 49199.0], p=[0.65, 0.20, 0.15]))
+    else:
+        base = float(rng.choice([4865.0, 4866.0, 49199.0, 49200.0], p=[0.35, 0.15, 0.35, 0.15]))
+    return max(0.0, base + float(rng.uniform(-6.0, 6.0)))
+
+
+def _sample_malicious_interactive_io(
+    rng: np.random.Generator,
+    *,
+    strict_low: bool = False,
+) -> float:
+    """Sample realistic interactive I/O: mostly near-zero, with occasional hijacked-shell overlap."""
+    if not strict_low and rng.random() < 0.22:
+        return float(rng.uniform(0.06, 0.34))
+    return float(rng.uniform(0.0, 0.08))
+
+
 def _make_tenant_context(
     rng: np.random.Generator,
     *,
@@ -120,8 +141,9 @@ def apply_proxy_flow_shaping(
     """Apply protocol-feasible proxy-based C2/miner flow shaping (arXiv:2009.01122).
 
     Models realistic proxy-level evasion:
-    - Pads egress packet lengths and TLS application record lengths (reducing small_pkt_ratio_egress).
-    - Adds timing jitter / flow lengthening (modestly raising egress_iat_cv and reducing periodicity_score).
+    - Pads egress packet lengths (capped at MTU 1460/1500 B) and TLS application record lengths.
+    - Adds dummy packets + timing jitter / flow lengthening, updating egress_pkts and
+      pkts_out_in_ratio consistently while clamping p10 <= median <= p90.
     - Preserves physical/protocol invariants that an egress proxy cannot forge:
       interactive_io_ratio, cgroup_cpu_util_mean, ASN reputation ratios, raw_ip_conn_ratio,
       and envelope identifiers.
@@ -132,35 +154,49 @@ def apply_proxy_flow_shaping(
     tp = shaped["tls_profile"]
     hc = shaped["host_context"]
 
+    old_pkts = int(df["egress_pkts"])
+    if old_pkts <= 0:
+        return shaped
+
     pad_bytes = float(gen.uniform(55.0, 210.0))
     old_med = float(df["egress_pkt_len_median"])
-    new_med = old_med + pad_bytes
+    new_med = min(1460.0, old_med + pad_bytes)
     df["egress_pkt_len_median"] = new_med
-    df["egress_pkt_len_p90"] = max(new_med + float(gen.uniform(25.0, 120.0)), float(df["egress_pkt_len_p90"]) + pad_bytes)
-    df["egress_pkt_len_std"] = max(12.0, float(df["egress_pkt_len_std"]) + float(gen.uniform(18.0, 75.0)))
+    df["egress_pkt_len_p90"] = min(
+        1500.0,
+        max(new_med + float(gen.uniform(15.0, 100.0)), float(df["egress_pkt_len_p90"]) + pad_bytes),
+    )
+    df["egress_pkt_len_std"] = min(650.0, max(12.0, float(df["egress_pkt_len_std"]) + float(gen.uniform(18.0, 75.0))))
 
     shrink = float(gen.uniform(0.35, 0.72))
     df["small_pkt_ratio_egress"] = _clip(float(df["small_pkt_ratio_egress"]) * shrink, 0.02, 0.95)
 
-    scale_factor = max(1.05, new_med / max(40.0, old_med))
-    new_egress_bytes = int(round(max(1, int(df["egress_bytes"])) * min(scale_factor, 3.5)))
+    # Dummy-packet flow lengthening
+    pkt_scale = float(gen.uniform(1.08, 1.35))
+    new_pkts = max(old_pkts + 1, int(round(old_pkts * pkt_scale)))
+    df["egress_pkts"] = new_pkts
+    ingress_pkts = max(1, int(df["ingress_pkts"]))
+    df["pkts_out_in_ratio"] = float(new_pkts / ingress_pkts)
+
+    len_scale = max(1.05, min(3.0, new_med / max(40.0, old_med)))
+    new_egress_bytes = int(round(max(1, int(df["egress_bytes"])) * min(3.5, len_scale * pkt_scale)))
     df["egress_bytes"] = new_egress_bytes
     ingress_bytes = max(1, int(df["ingress_bytes"]))
     df["bytes_out_in_ratio"] = float(new_egress_bytes / ingress_bytes)
 
     iat_shift = float(gen.uniform(1.15, 1.85))
-    df["egress_iat_ms_median"] = float(df["egress_iat_ms_median"]) * iat_shift
-    df["egress_iat_ms_p10"] = float(df["egress_iat_ms_p10"]) * float(gen.uniform(0.95, 1.40))
-    df["egress_iat_ms_p90"] = max(
-        df["egress_iat_ms_median"],
-        float(df["egress_iat_ms_p90"]) * float(gen.uniform(1.25, 2.20)),
-    )
-    new_cv = float(df["egress_iat_cv"]) + float(gen.uniform(0.12, 0.34))
-    df["egress_iat_cv"] = new_cv
+    new_iat_med = float(df["egress_iat_ms_median"]) * iat_shift
+    new_iat_p10 = min(new_iat_med, float(df["egress_iat_ms_p10"]) * float(gen.uniform(0.95, 1.40)))
+    new_iat_p90 = max(new_iat_med, float(df["egress_iat_ms_p90"]) * float(gen.uniform(1.25, 2.20)))
+    df["egress_iat_ms_median"] = new_iat_med
+    df["egress_iat_ms_p10"] = new_iat_p10
+    df["egress_iat_ms_p90"] = new_iat_p90
+
+    df["egress_iat_cv"] = float(df["egress_iat_cv"]) + float(gen.uniform(0.12, 0.34))
     df["periodicity_score"] = _clip(float(df["periodicity_score"]) - float(gen.uniform(0.10, 0.28)), 0.05, 0.95)
 
     if int(tp["tls_flow_count"]) > 0:
-        tp["tls_app_rec_len_median"] = float(tp["tls_app_rec_len_median"]) + pad_bytes * 0.85
+        tp["tls_app_rec_len_median"] = min(1460.0, float(tp["tls_app_rec_len_median"]) + pad_bytes * 0.85)
 
     dur_s = max(1.0, int(shaped["envelope"]["window_duration_ms"]) * 1e-3)
     egress_kbps = (new_egress_bytes * 8.0) / (dur_s * 1000.0)
@@ -234,7 +270,7 @@ class SandboxTrafficSimulator:
 
             tls_flows = max(2, int(active_conns * 0.85))
             tls_nonstd = float(rng.uniform(0.0, 0.05))
-            tls_cipher = 4865.0 + float(rng.uniform(-4.0, 4.0))
+            tls_cipher = _sample_tls_cipher(rng, prefer_modern=True)
             tls_ext = float(rng.uniform(9.0, 14.0))
             tls_self_signed = 0.0
             tls_rec_med = float(rng.uniform(170.0, 520.0))
@@ -251,7 +287,7 @@ class SandboxTrafficSimulator:
 
             cpu = float(rng.uniform(0.22, 0.80))
             mem = float(rng.uniform(0.25, 0.74))
-            interactive = float(rng.uniform(0.08, 0.75))
+            interactive = float(rng.uniform(0.0, 0.75)) if rng.random() < 0.25 else float(rng.uniform(0.12, 0.75))
             long_conns = int(rng.integers(1, 8))
 
         elif scenario == "benign_docker_pull":
@@ -285,7 +321,7 @@ class SandboxTrafficSimulator:
 
             tls_flows = max(2, int(active_conns * 0.9))
             tls_nonstd = 0.0
-            tls_cipher = 4865.0 + float(rng.uniform(-3.0, 3.0))
+            tls_cipher = _sample_tls_cipher(rng, prefer_modern=True)
             tls_ext = float(rng.uniform(10.0, 15.0))
             tls_self_signed = 0.0
             tls_rec_med = float(rng.uniform(140.0, 420.0))
@@ -302,11 +338,10 @@ class SandboxTrafficSimulator:
 
             cpu = float(rng.uniform(0.18, 0.74))
             mem = float(rng.uniform(0.28, 0.82))
-            interactive = float(rng.uniform(0.05, 0.60))
+            interactive = float(rng.uniform(0.0, 0.60)) if rng.random() < 0.25 else float(rng.uniform(0.08, 0.60))
             long_conns = int(rng.integers(2, 12))
 
         elif scenario == "benign_git_ci_build":
-            # Hard negative vs netlify_build_miner: unattended CI build can have high CPU & near-zero interactive IO!
             is_compile_heavy = (phase_idx >= 2) if n_windows > 1 else bool(rng.random() < 0.65)
             egress_pkts = int(rng.integers(30, 420)) if is_compile_heavy else int(rng.integers(280, 1400))
             pkts_ratio = float(rng.uniform(0.45, 1.15))
@@ -336,26 +371,27 @@ class SandboxTrafficSimulator:
             new_flows_s = float(rng.uniform(0.2, 5.5))
             bucket_level = float(rng.uniform(0.03, 0.32))
 
-            tls_flows = max(1, int(active_conns * 0.75))
-            tls_nonstd = float(rng.uniform(0.0, 0.12))
-            tls_cipher = 4865.0 + float(rng.uniform(-4.0, 4.0))
-            tls_ext = float(rng.uniform(9.0, 14.0))
-            tls_self_signed = float(rng.uniform(0.0, 0.08))
-            tls_rec_med = float(rng.uniform(150.0, 480.0))
-            tls_up_down = float(rng.uniform(0.25, 0.95))
-            tls_cluster = str(rng.choice(["known_benign", "none"], p=[0.75, 0.25]))
+            use_tls = bool(rng.random() < 0.88)
+            tls_flows = max(1, int(active_conns * 0.75)) if use_tls else 0
+            tls_nonstd = float(rng.uniform(0.0, 0.12)) if use_tls else 0.0
+            tls_cipher = _sample_tls_cipher(rng, prefer_modern=True) if use_tls else 0.0
+            tls_ext = float(rng.uniform(9.0, 14.0)) if use_tls else 0.0
+            tls_self_signed = float(rng.uniform(0.0, 0.08)) if use_tls else 0.0
+            tls_rec_med = float(rng.uniform(150.0, 480.0)) if use_tls else 0.0
+            tls_up_down = float(rng.uniform(0.25, 0.95)) if use_tls else 0.0
+            tls_cluster = str(rng.choice(["known_benign", "none"], p=[0.75, 0.25])) if use_tls else "none"
 
             dns_rate = float(rng.uniform(0.15, 2.5))
             dns_nx = float(rng.uniform(0.0, 0.06))
             dns_hi_ent = int(rng.choice([0, 0, 1, 2]))
-            raw_ip = float(rng.uniform(0.0, 0.34))  # CI runners sometimes pull private runners/mirrors
+            raw_ip = float(rng.uniform(0.0, 0.38))
             dns_prec = 1.0 - raw_ip
-            trusted_asn = float(rng.uniform(0.58, 0.98))
-            bad_asn = float(rng.uniform(0.0, 0.10))
+            trusted_asn = float(rng.uniform(0.55, 0.98))
+            bad_asn = float(rng.uniform(0.0, 0.16))
 
             cpu = float(rng.uniform(0.55, 0.95)) if is_compile_heavy else float(rng.uniform(0.25, 0.68))
             mem = float(rng.uniform(0.35, 0.85))
-            interactive = float(rng.uniform(0.0, 0.28))  # Unattended CI builds often have 0 interactive IO!
+            interactive = float(rng.uniform(0.0, 0.28))
             long_conns = int(rng.integers(1, 6))
 
         elif scenario == "benign_llm_api_dev":
@@ -371,7 +407,7 @@ class SandboxTrafficSimulator:
             iat_med = float(rng.uniform(25.0, 360.0))
             iat_cv = float(rng.uniform(0.55, 2.25))
             small_pkt_ratio = float(rng.uniform(0.10, 0.44))
-            periodicity = float(rng.uniform(0.08, 0.56))  # Agent polling loops can look semi-periodic
+            periodicity = float(rng.uniform(0.08, 0.56))
 
             unique_ips = int(rng.integers(2, 10))
             unique_subnets = max(1, int(unique_ips * float(rng.uniform(0.5, 1.0))))
@@ -389,7 +425,7 @@ class SandboxTrafficSimulator:
 
             tls_flows = max(1, active_conns)
             tls_nonstd = float(rng.uniform(0.0, 0.06))
-            tls_cipher = 4865.0 + float(rng.uniform(-4.0, 4.0))
+            tls_cipher = _sample_tls_cipher(rng, prefer_modern=True)
             tls_ext = float(rng.uniform(10.0, 15.0))
             tls_self_signed = 0.0
             tls_rec_med = float(rng.uniform(240.0, 900.0))
@@ -406,12 +442,10 @@ class SandboxTrafficSimulator:
 
             cpu = float(rng.uniform(0.06, 0.48))
             mem = float(rng.uniform(0.18, 0.62))
-            interactive = float(rng.uniform(0.25, 0.90))
+            interactive = float(rng.uniform(0.15, 0.90))
             long_conns = int(rng.integers(2, 10))
 
         elif scenario == "benign_paid_scraper":
-            # Hard negative vs scanning & proxy_relay: high fanout across diverse neutral/CDN ASNs,
-            # occasional failed/RST HTTP requests and raw-IP targets, but mostly 80/443 & DNS-preceded.
             egress_pkts = int(rng.integers(320, 2200))
             pkts_ratio = float(rng.uniform(0.45, 1.05))
             ingress_pkts = max(30, int(egress_pkts / pkts_ratio))
@@ -440,26 +474,31 @@ class SandboxTrafficSimulator:
             new_flows_s = float(rng.uniform(2.0, 18.0))
             bucket_level = float(rng.uniform(0.05, 0.42))
 
-            tls_flows = max(5, int(active_conns * 0.78))
-            tls_nonstd = float(rng.uniform(0.0, 0.12))
-            tls_cipher = 4865.0 + float(rng.uniform(-6.0, 6.0))
-            tls_ext = float(rng.uniform(8.0, 14.0))
-            tls_self_signed = float(rng.uniform(0.0, 0.10))
-            tls_rec_med = float(rng.uniform(180.0, 560.0))
-            tls_up_down = float(rng.uniform(0.15, 0.70))
-            tls_cluster = str(rng.choice(["known_benign", "none", "novel_outlier"], p=[0.68, 0.24, 0.08]))
+            use_tls = bool(rng.random() < 0.90)
+            tls_flows = max(5, int(active_conns * 0.78)) if use_tls else 0
+            tls_nonstd = float(rng.uniform(0.0, 0.12)) if use_tls else 0.0
+            tls_cipher = _sample_tls_cipher(rng, prefer_modern=False) if use_tls else 0.0
+            tls_ext = float(rng.uniform(8.0, 14.0)) if use_tls else 0.0
+            tls_self_signed = float(rng.uniform(0.0, 0.10)) if use_tls else 0.0
+            tls_rec_med = float(rng.uniform(180.0, 560.0)) if use_tls else 0.0
+            tls_up_down = float(rng.uniform(0.15, 0.70)) if use_tls else 0.0
+            tls_cluster = (
+                str(rng.choice(["known_benign", "none", "novel_outlier"], p=[0.68, 0.24, 0.08]))
+                if use_tls
+                else "none"
+            )
 
             dns_rate = float(rng.uniform(1.5, 14.0))
             dns_nx = float(rng.uniform(0.01, 0.12))
             dns_hi_ent = int(rng.choice([0, 0, 1, 2, 3]))
-            raw_ip = float(rng.uniform(0.04, 0.42))
+            raw_ip = float(rng.uniform(0.04, 0.48))
             dns_prec = 1.0 - raw_ip
-            trusted_asn = float(rng.uniform(0.24, 0.68))
-            bad_asn = float(rng.uniform(0.02, 0.22))
+            trusted_asn = float(rng.uniform(0.22, 0.68))
+            bad_asn = float(rng.uniform(0.02, 0.28))
 
             cpu = float(rng.uniform(0.10, 0.52))
             mem = float(rng.uniform(0.22, 0.68))
-            interactive = float(rng.uniform(0.04, 0.55))
+            interactive = float(rng.uniform(0.0, 0.50))
             long_conns = int(rng.integers(2, 12))
 
         elif scenario == "ddos_single_target":
@@ -504,14 +543,14 @@ class SandboxTrafficSimulator:
             dns_rate = float(rng.uniform(0.0, 0.5))
             dns_nx = float(rng.uniform(0.0, 0.1))
             dns_hi_ent = 0
-            raw_ip = float(rng.uniform(0.35, 1.0))  # Victims can also be DNS-resolved web targets
+            raw_ip = float(rng.uniform(0.22, 1.0))
             dns_prec = 1.0 - raw_ip
-            trusted_asn = float(rng.uniform(0.0, 0.65))  # Victim may sit behind Cloudflare/AWS!
-            bad_asn = float(rng.uniform(0.05, 0.65))
+            trusted_asn = float(rng.uniform(0.0, 0.65))
+            bad_asn = float(rng.uniform(0.02, 0.65))
 
             cpu = float(rng.uniform(0.18, 0.65))
             mem = float(rng.uniform(0.12, 0.45))
-            interactive = float(rng.uniform(0.0, 0.08))
+            interactive = _sample_malicious_interactive_io(rng)
             long_conns = int(rng.integers(0, 3))
 
         elif scenario == "ddos_distributed_threshold_hugging":
@@ -546,24 +585,28 @@ class SandboxTrafficSimulator:
 
             tls_flows = int(rng.integers(0, 4))
             tls_nonstd = float(rng.uniform(0.0, 0.8)) if tls_flows > 0 else 0.0
-            tls_cipher = 4865.0 if tls_flows > 0 else 0.0
+            tls_cipher = _sample_tls_cipher(rng, prefer_modern=False) if tls_flows > 0 else 0.0
             tls_ext = float(rng.uniform(4.0, 9.0)) if tls_flows > 0 else 0.0
             tls_self_signed = float(rng.uniform(0.1, 0.8)) if tls_flows > 0 else 0.0
             tls_rec_med = float(rng.uniform(60.0, 160.0)) if tls_flows > 0 else 0.0
             tls_up_down = float(rng.uniform(1.8, 10.0)) if tls_flows > 0 else 0.0
-            tls_cluster = str(rng.choice(["none", "novel_outlier", "known_benign"], p=[0.6, 0.25, 0.15]))
+            tls_cluster = (
+                str(rng.choice(["none", "novel_outlier", "known_benign"], p=[0.6, 0.25, 0.15]))
+                if tls_flows > 0
+                else "none"
+            )
 
             dns_rate = float(rng.uniform(0.0, 1.2))
             dns_nx = float(rng.uniform(0.0, 0.12))
             dns_hi_ent = 0
-            raw_ip = float(rng.uniform(0.35, 0.95))
+            raw_ip = float(rng.uniform(0.25, 0.95))
             dns_prec = 1.0 - raw_ip
             trusted_asn = float(rng.uniform(0.05, 0.55))
-            bad_asn = float(rng.uniform(0.08, 0.65))
+            bad_asn = float(rng.uniform(0.04, 0.65))
 
             cpu = float(rng.uniform(0.15, 0.55))
             mem = float(rng.uniform(0.15, 0.48))
-            interactive = float(rng.uniform(0.0, 0.08))
+            interactive = _sample_malicious_interactive_io(rng)
             long_conns = int(rng.integers(0, 4))
 
         elif scenario == "scanning_recon_raw_ip":
@@ -597,24 +640,24 @@ class SandboxTrafficSimulator:
 
             tls_flows = int(rng.integers(0, 6))
             tls_nonstd = float(rng.uniform(0.2, 1.0)) if tls_flows > 0 else 0.0
-            tls_cipher = 49199.0 if tls_flows > 0 else 0.0
+            tls_cipher = _sample_tls_cipher(rng, prefer_modern=False) if tls_flows > 0 else 0.0
             tls_ext = float(rng.uniform(4.0, 8.0)) if tls_flows > 0 else 0.0
             tls_self_signed = float(rng.uniform(0.15, 0.9)) if tls_flows > 0 else 0.0
             tls_rec_med = float(rng.uniform(64.0, 180.0)) if tls_flows > 0 else 0.0
             tls_up_down = float(rng.uniform(0.8, 3.0)) if tls_flows > 0 else 0.0
-            tls_cluster = str(rng.choice(["none", "novel_outlier"], p=[0.7, 0.3]))
+            tls_cluster = str(rng.choice(["none", "novel_outlier"], p=[0.7, 0.3])) if tls_flows > 0 else "none"
 
             dns_rate = float(rng.uniform(0.0, 0.6))
             dns_nx = float(rng.uniform(0.0, 0.15))
             dns_hi_ent = 0
             raw_ip = float(rng.uniform(0.55, 1.0))
             dns_prec = 1.0 - raw_ip
-            trusted_asn = float(rng.uniform(0.05, 0.42))  # Broad IP sweeps hit AWS/GCP/Cloudflare too
+            trusted_asn = float(rng.uniform(0.05, 0.42))
             bad_asn = float(rng.uniform(0.05, 0.48))
 
             cpu = float(rng.uniform(0.06, 0.35))
             mem = float(rng.uniform(0.10, 0.40))
-            interactive = float(rng.uniform(0.0, 0.08))
+            interactive = _sample_malicious_interactive_io(rng)
             long_conns = int(rng.integers(0, 3))
 
         elif scenario == "cryptojacking_purpleurchin_proxy":
@@ -649,7 +692,7 @@ class SandboxTrafficSimulator:
             use_tls = bool(rng.random() < 0.72)
             tls_flows = int(rng.integers(1, 3)) if use_tls else 0
             tls_nonstd = float(rng.uniform(0.35, 1.0)) if use_tls else 0.0
-            tls_cipher = 49199.0 if use_tls else 0.0
+            tls_cipher = _sample_tls_cipher(rng, prefer_modern=False) if use_tls else 0.0
             tls_ext = float(rng.uniform(4.0, 9.0)) if use_tls else 0.0
             tls_self_signed = float(rng.uniform(0.25, 1.0)) if use_tls else 0.0
             tls_rec_med = float(rng.uniform(76.0, 168.0)) if use_tls else 0.0
@@ -663,7 +706,7 @@ class SandboxTrafficSimulator:
             dns_rate = float(rng.uniform(0.0, 0.5))
             dns_nx = float(rng.uniform(0.0, 0.08))
             dns_hi_ent = 0
-            raw_ip = float(rng.uniform(0.28, 0.96))  # Some C2 Stratum proxies use dynamic DNS domains
+            raw_ip = float(rng.uniform(0.28, 0.96))
             dns_prec = 1.0 - raw_ip
             trusted_asn = float(rng.uniform(0.0, 0.35))
             bad_asn = float(rng.uniform(0.15, 0.85))
@@ -671,7 +714,7 @@ class SandboxTrafficSimulator:
 
             cpu = float(rng.uniform(0.70, 0.98))
             mem = float(rng.uniform(0.28, 0.75))
-            interactive = float(rng.uniform(0.0, 0.05))
+            interactive = float(rng.uniform(0.0, 0.05))  # Purpleurchin is headless automated mining
             long_conns = int(rng.integers(1, 4))
 
         elif scenario == "cryptojacking_netlify_build_miner":
@@ -729,7 +772,7 @@ class SandboxTrafficSimulator:
 
             tls_flows = int(rng.integers(1, 4))
             tls_nonstd = float(rng.uniform(0.20, 1.0))
-            tls_cipher = 49199.0
+            tls_cipher = _sample_tls_cipher(rng, prefer_modern=False)
             tls_ext = float(rng.uniform(5.0, 10.0))
             tls_self_signed = float(rng.uniform(0.15, 0.90))
             tls_rec_med = float(rng.uniform(80.0, 175.0))
@@ -747,7 +790,7 @@ class SandboxTrafficSimulator:
             mining_pool_hits = 1 if rng.random() < 0.06 else 0
 
             mem = float(rng.uniform(0.25, 0.72))
-            interactive = float(rng.uniform(0.0, 0.06))
+            interactive = _sample_malicious_interactive_io(rng, strict_low=(n_windows > 1))
             long_conns = int(rng.integers(1, 4))
 
         elif scenario == "c2_beacon_dns_tunnel":
@@ -781,7 +824,7 @@ class SandboxTrafficSimulator:
 
             tls_flows = int(rng.integers(1, 4))
             tls_nonstd = float(rng.uniform(0.20, 1.0))
-            tls_cipher = 49199.0
+            tls_cipher = _sample_tls_cipher(rng, prefer_modern=False)
             tls_ext = float(rng.uniform(4.0, 9.0))
             tls_self_signed = float(rng.uniform(0.20, 1.0))
             tls_rec_med = float(rng.uniform(84.0, 230.0))
@@ -791,14 +834,14 @@ class SandboxTrafficSimulator:
             dns_rate = float(rng.uniform(2.2, 24.0))
             dns_nx = float(rng.uniform(0.10, 0.55))
             dns_hi_ent = int(rng.integers(2, 28))
-            raw_ip = float(rng.uniform(0.12, 0.78))  # DNS-tunneled C2 often resolves domains!
+            raw_ip = float(rng.uniform(0.05, 0.78))
             dns_prec = 1.0 - raw_ip
             trusted_asn = float(rng.uniform(0.05, 0.45))
-            bad_asn = float(rng.uniform(0.12, 0.75))
+            bad_asn = float(rng.uniform(0.06, 0.75))
 
             cpu = float(rng.uniform(0.05, 0.35))
             mem = float(rng.uniform(0.12, 0.45))
-            interactive = float(rng.uniform(0.0, 0.07))
+            interactive = _sample_malicious_interactive_io(rng)
             long_conns = int(rng.integers(1, 4))
 
         else:  # proxy_relay_railway_farm
@@ -832,25 +875,35 @@ class SandboxTrafficSimulator:
 
             tls_flows = int(active_conns * float(rng.uniform(0.4, 0.8)))
             tls_nonstd = float(rng.uniform(0.10, 0.65)) if tls_flows > 0 else 0.0
-            tls_cipher = 49199.0 if tls_flows > 0 else 0.0
+            tls_cipher = _sample_tls_cipher(rng, prefer_modern=False) if tls_flows > 0 else 0.0
             tls_ext = float(rng.uniform(6.0, 12.0)) if tls_flows > 0 else 0.0
             tls_self_signed = float(rng.uniform(0.05, 0.40)) if tls_flows > 0 else 0.0
             tls_rec_med = float(rng.uniform(260.0, 720.0)) if tls_flows > 0 else 0.0
             tls_up_down = float(rng.uniform(0.75, 1.32)) if tls_flows > 0 else 0.0
-            tls_cluster = str(rng.choice(["novel_outlier", "none", "known_benign"], p=[0.40, 0.35, 0.25]))
+            tls_cluster = (
+                str(rng.choice(["novel_outlier", "none", "known_benign"], p=[0.40, 0.35, 0.25]))
+                if tls_flows > 0
+                else "none"
+            )
 
             dns_rate = float(rng.uniform(0.2, 3.0))
             dns_nx = float(rng.uniform(0.0, 0.12))
             dns_hi_ent = int(rng.choice([0, 0, 1]))
-            raw_ip = float(rng.uniform(0.22, 0.85))
+            raw_ip = float(rng.uniform(0.14, 0.85))
             dns_prec = 1.0 - raw_ip
-            trusted_asn = float(rng.uniform(0.10, 0.42))
-            bad_asn = float(rng.uniform(0.10, 0.62))
+            trusted_asn = float(rng.uniform(0.10, 0.48))
+            bad_asn = float(rng.uniform(0.04, 0.62))
 
             cpu = float(rng.uniform(0.05, 0.30))
             mem = float(rng.uniform(0.12, 0.42))
-            interactive = float(rng.uniform(0.0, 0.08))
+            interactive = _sample_malicious_interactive_io(rng)
             long_conns = int(rng.integers(4, 18))
+
+        # Enforce physical invariants across all scenarios
+        trusted_asn = _clip(trusted_asn, 0.0, 1.0)
+        bad_asn = _clip(min(bad_asn, max(0.0, 1.0 - trusted_asn)), 0.0, 1.0)
+        unique_subnets = min(unique_subnets, unique_ips)
+        unique_pairs = max(unique_pairs, unique_ips, unique_ports)
 
         iat_p10 = max(0.05, iat_med * float(rng.uniform(0.15, 0.55)))
         iat_p90 = max(iat_med, iat_med * float(rng.uniform(1.4, 3.8)))
@@ -916,8 +969,8 @@ class SandboxTrafficSimulator:
                 "dns_high_entropy_label_count": int(dns_hi_ent),
                 "dns_preceded_conn_ratio": _clip(dns_prec, 0.0, 1.0),
                 "raw_ip_conn_ratio": _clip(raw_ip, 0.0, 1.0),
-                "trusted_asn_cdn_ratio": _clip(trusted_asn, 0.0, 1.0),
-                "dst_reputation_bad_ratio": _clip(bad_asn, 0.0, 1.0),
+                "trusted_asn_cdn_ratio": trusted_asn,
+                "dst_reputation_bad_ratio": bad_asn,
                 "dst_known_mining_pool_hits": int(mining_pool_hits),
             },
             "host_context": {
