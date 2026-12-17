@@ -223,27 +223,48 @@ reo_iat_update(struct vm_sketch *s, __u64 elapsed_ns)
 }
 
 /*
+ * Compute elapsed decay ticks (2^28 ns each) and advance *last_decay_ns_ptr.
+ * Shared by both per-CPU sketch EWMA decay and global vm_enforce_state decay.
+ * Returns clamped tick count in [0, REO_MAX_DECAY_TICKS].
+ */
+REO_INLINE __u32
+reo_advance_decay_ticks(__u64 *last_decay_ns_ptr, __u64 now_ns)
+{
+    __u64 last = *last_decay_ns_ptr;
+    if (last == 0ULL) {
+        *last_decay_ns_ptr = now_ns;
+        return 0U;
+    }
+    if (now_ns <= last)
+        return 0U;
+
+    __u64 elapsed_ns = now_ns - last;
+    __u64 ticks64 = elapsed_ns >> REO_DECAY_TICK_SHIFT;
+    if (ticks64 == 0ULL)
+        return 0U;
+
+    __u32 ticks = (ticks64 >= (__u64)REO_MAX_DECAY_TICKS)
+                      ? REO_MAX_DECAY_TICKS
+                      : (__u32)ticks64;
+
+    if (ticks >= REO_MAX_DECAY_TICKS)
+        *last_decay_ns_ptr = now_ns;
+    else
+        *last_decay_ns_ptr = last + (ticks64 << REO_DECAY_TICK_SHIFT);
+
+    return ticks;
+}
+
+/*
  * Advance EWMA decay clock cleanly by tick boundaries using last_decay_ns.
  * Works accurately even under > 3.7 pps continuous packet streams.
  */
 REO_INLINE void
 reo_sketch_maybe_decay(struct vm_sketch *s, __u64 now_ns)
 {
-    if (s->last_decay_ns == 0ULL) {
-        s->last_decay_ns = now_ns;
+    __u32 ticks = reo_advance_decay_ticks(&s->last_decay_ns, now_ns);
+    if (ticks == 0U)
         return;
-    }
-    if (now_ns <= s->last_decay_ns)
-        return;
-
-    __u64 elapsed_ns = now_ns - s->last_decay_ns;
-    __u64 ticks64 = elapsed_ns >> REO_DECAY_TICK_SHIFT;
-    if (ticks64 == 0ULL)
-        return;
-
-    __u32 ticks = (ticks64 >= (__u64)REO_MAX_DECAY_TICKS)
-                      ? REO_MAX_DECAY_TICKS
-                      : (__u32)ticks64;
 
     s->egress_bytes_ewma = reo_ewma_decay_val(s->egress_bytes_ewma, ticks);
     s->ingress_bytes_ewma = reo_ewma_decay_val(s->ingress_bytes_ewma, ticks);
@@ -251,11 +272,21 @@ reo_sketch_maybe_decay(struct vm_sketch *s, __u64 now_ns)
     s->ingress_pkts_ewma = reo_ewma_decay_val(s->ingress_pkts_ewma, ticks);
     s->small_egress_pkts_ewma =
         reo_ewma_decay_val(s->small_egress_pkts_ewma, ticks);
+}
 
-    if (ticks >= REO_MAX_DECAY_TICKS)
-        s->last_decay_ns = now_ns;
-    else
-        s->last_decay_ns += (ticks64 << REO_DECAY_TICK_SHIFT);
+/* Decay global cross-CPU enforcement state (passed_bytes_ewma & udp_dst_ewma). */
+REO_INLINE void
+reo_enforce_maybe_decay(struct vm_enforce_state *enf, __u64 now_ns)
+{
+    if (!enf)
+        return;
+    __u32 ticks = reo_advance_decay_ticks(&enf->last_decay_ns, now_ns);
+    if (ticks == 0U)
+        return;
+
+    enf->passed_bytes_ewma = reo_ewma_decay_val(enf->passed_bytes_ewma, ticks);
+    enf->udp_dst_ewma =
+        (__u32)reo_ewma_decay_val((__u64)enf->udp_dst_ewma, ticks);
 }
 
 /*
@@ -344,12 +375,53 @@ reo_sketch_record_pkt(struct vm_sketch *s,
     }
 }
 
-/* Increment active_tcp_udp_conns only after policy passes a new TCP SYN or new UDP dst. */
+/* Increment active_tcp_udp_conns in per-CPU sketch only after policy passes. */
 REO_INLINE void
 reo_sketch_confirm_egress_pass(struct vm_sketch *s, __u8 is_new_flow)
 {
     if (s && is_new_flow)
         s->active_tcp_udp_conns += 1U;
+}
+
+/*
+ * Charge global cross-CPU enforcement state ONLY after REO_ACT_PASS so dropped
+ * packets/retransmits cannot cause self-throttle lockout (VULN-034, VULN-035).
+ */
+REO_INLINE void
+reo_enforce_confirm_pass(struct vm_enforce_state *enf,
+                         __u32 pkt_len,
+                         __u8 is_new_tcp_syn,
+                         __u8 is_new_udp_dst)
+{
+    if (!enf)
+        return;
+
+    __sync_fetch_and_add(&enf->passed_bytes_ewma,
+                         ((__u64)pkt_len) << REO_EWMA_FP_SHIFT);
+    if (is_new_tcp_syn)
+        __sync_fetch_and_add(&enf->active_tcp_conns, 1U);
+    if (is_new_udp_dst && enf->udp_dst_ewma < 0x40000000U)
+        __sync_fetch_and_add(&enf->udp_dst_ewma, 1U << REO_EWMA_FP_SHIFT);
+}
+
+/*
+ * Guarded atomic decrement of global active_tcp_conns on valid FIN/RST
+ * (ignoring spoofed SYN|FIN and SYN|RST) called from both egress and ingress.
+ */
+REO_INLINE void
+reo_enforce_on_tcp_close(struct vm_enforce_state *enf, __u8 tcp_flags)
+{
+    if (!enf)
+        return;
+
+    if ((tcp_flags & 0x06U) == 0x04U || (tcp_flags & 0x03U) == 0x01U) {
+        if (enf->active_tcp_conns > 0U &&
+            enf->active_tcp_conns < 0x80000000U) {
+            __sync_fetch_and_add(&enf->active_tcp_conns, (__u32)-1);
+            if (enf->active_tcp_conns >= 0x80000000U)
+                __sync_fetch_and_add(&enf->active_tcp_conns, 1U);
+        }
+    }
 }
 
 /*
@@ -433,22 +505,23 @@ reo_is_allowed_web_proto_port(__u8 proto, __u16 dst_port)
 
 REO_INLINE __u8
 reo_throttle_exceeded(const struct vm_policy *pol,
-                      const struct vm_sketch *sketch)
+                      const struct vm_enforce_state *enf)
 {
-    if (!pol || pol->throttle_bps_limit == 0ULL || !sketch)
+    if (!pol || pol->throttle_bps_limit == 0ULL || !enf)
         return 0U;
-    /* egress_bytes_ewma is Q8 bytes/sec -> >> (8 - 3) = >> 5 converts to bits/sec. */
-    __u64 approx_bps = sketch->egress_bytes_ewma >> (REO_EWMA_FP_SHIFT - 3);
+    /* passed_bytes_ewma is Q8 bytes/sec of PASSED traffic -> >> 5 converts to bits/sec. */
+    __u64 approx_bps = enf->passed_bytes_ewma >> (REO_EWMA_FP_SHIFT - 3);
     return (approx_bps > pol->throttle_bps_limit) ? 1U : 0U;
 }
 
 /*
  * Shared 4-band graduated enforcement evaluator used identically by
  * reo_xdp.bpf.c, reo_tc_egress.bpf.c, and host unit tests.
+ * Reads global cross-CPU vm_enforce_state (not per-CPU vm_sketch).
  */
 REO_INLINE enum reo_action
 reo_eval_egress_policy(const struct vm_policy *pol,
-                       const struct vm_sketch *sketch,
+                       const struct vm_enforce_state *enf,
                        __u8 proto,
                        __be32 dst_ip,
                        __u16 dst_port,
@@ -479,11 +552,16 @@ reo_eval_egress_policy(const struct vm_policy *pol,
         return REO_ACT_DROP;
     }
 
-    if (pol && pol->max_tcp_udp_conns > 0U && is_new_flow && sketch &&
-        sketch->active_tcp_udp_conns >= pol->max_tcp_udp_conns) {
-        if (out_reason)
-            *out_reason = REO_DROP_CONN_CAP;
-        return REO_ACT_DROP;
+    if (pol && pol->max_tcp_udp_conns > 0U && is_new_flow && enf) {
+        __u32 active_tcp = (enf->active_tcp_conns < 0x80000000U)
+                               ? enf->active_tcp_conns
+                               : 0U;
+        __u32 active_udp = enf->udp_dst_ewma >> REO_EWMA_FP_SHIFT;
+        if (active_tcp + active_udp >= pol->max_tcp_udp_conns) {
+            if (out_reason)
+                *out_reason = REO_DROP_CONN_CAP;
+            return REO_ACT_DROP;
+        }
     }
 
     if (band == (__u32)FULL_EGRESS) {
@@ -507,7 +585,7 @@ reo_eval_egress_policy(const struct vm_policy *pol,
             }
         }
         /* Enforce throttle_bps_limit (bits/sec) on all Band 1 traffic (including DNS). */
-        if (reo_throttle_exceeded(pol, sketch)) {
+        if (reo_throttle_exceeded(pol, enf)) {
             if (out_reason)
                 *out_reason = REO_DROP_THROTTLE_BPS;
             return REO_ACT_DROP;
@@ -535,7 +613,7 @@ reo_eval_egress_policy(const struct vm_policy *pol,
                 return REO_ACT_DROP;
             }
         }
-        if (reo_throttle_exceeded(pol, sketch)) {
+        if (reo_throttle_exceeded(pol, enf)) {
             if (out_reason)
                 *out_reason = REO_DROP_THROTTLE_BPS;
             return REO_ACT_DROP;

@@ -96,6 +96,20 @@ struct vm_sketch {
     __u8 hll_dst_ip_port[REO_HLL_REG_BYTES]; /* offset 120..151 */
 };
 
+/*
+ * Global cross-CPU per-VM enforcement state maintained in vm_enforce_state_map
+ * (BPF_MAP_TYPE_LRU_HASH, 24 bytes, 8-byte aligned, zero implicit padding).
+ * Tracks only PASSED egress bytes and cross-CPU TCP/UDP flow counts so
+ * multi-queue RSS cannot bypass caps by Nx and dropped packets cannot
+ * self-inflate bandwidth throttle lockouts.
+ */
+struct vm_enforce_state {
+    __u64 passed_bytes_ewma; /* offset 0: Q8 bytes/sec of PASSED egress only */
+    __u64 last_decay_ns;     /* offset 8: tick-aligned EWMA decay timestamp */
+    __u32 active_tcp_conns;  /* offset 16: global cross-CPU active TCP connections */
+    __u32 udp_dst_ewma;      /* offset 20: Q8 exponentially decayed new-UDP-dst count */
+};
+
 struct leaky_bucket_key {
     __u32  vm_id;
     __be32 dst_ip; /* IPv4 address in network byte order */

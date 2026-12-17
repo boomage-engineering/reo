@@ -57,6 +57,12 @@ static void test_struct_layout_and_abi(void)
     ASSERT_TRUE(sizeof(struct dns_ip_val) == 16);
     ASSERT_TRUE(sizeof(struct vm_policy) == 32);
     ASSERT_TRUE(offsetof(struct vm_policy, dns_proxy_ip) == 24);
+    ASSERT_TRUE(sizeof(struct vm_enforce_state) == 24);
+    ASSERT_TRUE(sizeof(struct vm_enforce_state) % 8 == 0);
+    ASSERT_TRUE(offsetof(struct vm_enforce_state, passed_bytes_ewma) == 0);
+    ASSERT_TRUE(offsetof(struct vm_enforce_state, last_decay_ns) == 8);
+    ASSERT_TRUE(offsetof(struct vm_enforce_state, active_tcp_conns) == 16);
+    ASSERT_TRUE(offsetof(struct vm_enforce_state, udp_dst_ewma) == 20);
     ASSERT_TRUE(sizeof(struct allowlist_ip_key) == 4);
     ASSERT_TRUE(sizeof(struct reo_drop_event) == 24);
 
@@ -65,8 +71,9 @@ static void test_struct_layout_and_abi(void)
     ASSERT_TRUE(CURATED_ALLOWLIST == 2);
     ASSERT_TRUE(CUT_AND_ESCALATE == 3);
 
-    printf("[PASS] test_struct_layout_and_abi (vm_sketch=%zuB, vm_policy=%zuB)\n",
-           sizeof(struct vm_sketch), sizeof(struct vm_policy));
+    printf("[PASS] test_struct_layout_and_abi (vm_sketch=%zuB, vm_policy=%zuB, vm_enforce_state=%zuB)\n",
+           sizeof(struct vm_sketch), sizeof(struct vm_policy),
+           sizeof(struct vm_enforce_state));
 }
 
 static void test_hll_cardinality_accuracy(void)
@@ -286,7 +293,7 @@ static void test_four_band_policy_and_security_fixes(void)
     const __be32 evil_dns  = 0x08080808U;
     const __be32 web_ip    = 0x8C527904U;
 
-    struct vm_sketch sk = {0};
+    struct vm_enforce_state enf = {0};
     struct vm_policy pol = {
         .band = FULL_EGRESS,
         .max_tcp_udp_conns = 50U,
@@ -299,99 +306,99 @@ static void test_four_band_policy_and_security_fixes(void)
     __u32 reason = 0U;
 
     /* NULL policy defaults to FULL_EGRESS; invalid band fails closed */
-    ASSERT_TRUE(reo_eval_egress_policy(NULL, &sk, 6U, web_ip, 443U, 1U, 0U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(NULL, &enf, 6U, web_ip, 443U, 1U, 0U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_PASS);
     pol.band = 99U;
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 443U, 1U, 1U, 1U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 443U, 1U, 1U, 1U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_CUT_AND_ESCALATE);
 
     /* Band 0: FULL_EGRESS + safety fuses */
     pol.band = FULL_EGRESS;
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 3333U, 1U, 0U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 3333U, 1U, 0U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_PASS);
     /* Blocklist overrides allowlist */
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 443U, 0U, 1U, 1U, 1U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 443U, 0U, 1U, 1U, 1U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_BLOCKLIST_HIT);
 
-    sk.active_tcp_udp_conns = 50U;
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 443U, 1U, 1U, 1U, 0U, 0U,
+    enf.active_tcp_conns = 50U;
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 443U, 1U, 1U, 1U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_CONN_CAP);
-    sk.active_tcp_udp_conns = 10U;
+    enf.active_tcp_conns = 10U;
 
     /* Band 1: THROTTLE_WEB_ONLY */
     pol.band = THROTTLE_WEB_ONLY;
     /* Port 53 ONLY allowed to configured dns_proxy_ip */
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 17U, dns_proxy, 53U, 0U, 0U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, dns_proxy, 53U, 0U, 0U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_PASS);
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 17U, evil_dns, 53U, 0U, 0U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, evil_dns, 53U, 0U, 0U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_NON_WEB_PORT);
     /* Port 53 dropped when dns_proxy_ip == 0 */
     pol.dns_proxy_ip = 0U;
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 17U, dns_proxy, 53U, 0U, 0U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, dns_proxy, 53U, 0U, 0U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     pol.dns_proxy_ip = dns_proxy;
 
     /* TCP 80/443 + UDP 443 (QUIC) DNS-preceded allowed; UDP/80 dropped */
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 443U, 1U, 1U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 443U, 1U, 1U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_PASS);
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 80U, 1U, 1U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 80U, 1U, 1U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_PASS);
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 17U, web_ip, 443U, 1U, 1U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, web_ip, 443U, 1U, 1U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_PASS);
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 17U, web_ip, 80U, 1U, 1U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, web_ip, 80U, 1U, 1U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_NON_WEB_PORT);
 
     /* Raw IP to 443 dropped */
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 443U, 1U, 0U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 443U, 1U, 0U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_RAW_IP_BAND2);
 
     /* Throttle BPS (bits/sec) applies at 8x: 50 KB/s = 400 Kbps passes, 200 KB/s = 1.6 Mbps drops */
-    sk.egress_bytes_ewma = 50000ULL << REO_EWMA_FP_SHIFT;
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 443U, 0U, 1U, 0U, 0U, 0U,
+    enf.passed_bytes_ewma = 50000ULL << REO_EWMA_FP_SHIFT;
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 443U, 0U, 1U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_PASS);
-    sk.egress_bytes_ewma = 200000ULL << REO_EWMA_FP_SHIFT;
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 17U, dns_proxy, 53U, 0U, 0U, 0U, 0U, 0U,
+    enf.passed_bytes_ewma = 200000ULL << REO_EWMA_FP_SHIFT;
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, dns_proxy, 53U, 0U, 0U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_THROTTLE_BPS);
-    sk.egress_bytes_ewma = 0ULL;
+    enf.passed_bytes_ewma = 0ULL;
 
     /* Band 2: CURATED_ALLOWLIST (TCP/443 + DNS-preceded + throttle_bps_limit + proxy DNS) */
     pol.band = CURATED_ALLOWLIST;
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 17U, dns_proxy, 53U, 0U, 0U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, dns_proxy, 53U, 0U, 0U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_PASS);
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 17U, evil_dns, 53U, 0U, 0U, 0U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, evil_dns, 53U, 0U, 0U, 0U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 443U, 1U, 1U, 1U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 443U, 1U, 1U, 1U, 0U, 0U,
                                        &reason) == REO_ACT_PASS);
     /* Allowlisted TCP/443 without DNS-preceded drops as raw IP */
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 443U, 1U, 0U, 1U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 443U, 1U, 0U, 1U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_RAW_IP_BAND2);
     /* Allowlisted IP on non-443/non-TCP (e.g. TCP/80, UDP/443, TCP/22, ICMP) drops */
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 80U, 1U, 1U, 1U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 80U, 1U, 1U, 1U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_NON_WEB_PORT);
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 17U, web_ip, 443U, 1U, 1U, 1U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, web_ip, 443U, 1U, 1U, 1U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_NON_WEB_PORT);
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 1U, web_ip, 0U, 0U, 0U, 1U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 1U, web_ip, 0U, 0U, 0U, 1U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     /* Band 2 throttle_bps_limit check */
-    sk.egress_bytes_ewma = 200000ULL << REO_EWMA_FP_SHIFT;
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 6U, web_ip, 443U, 0U, 1U, 1U, 0U, 0U,
+    enf.passed_bytes_ewma = 200000ULL << REO_EWMA_FP_SHIFT;
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 6U, web_ip, 443U, 0U, 1U, 1U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_THROTTLE_BPS);
-    sk.egress_bytes_ewma = 0ULL;
+    enf.passed_bytes_ewma = 0ULL;
 
     /* Band 3: CUT_AND_ESCALATE */
     pol.band = CUT_AND_ESCALATE;
-    ASSERT_TRUE(reo_eval_egress_policy(&pol, &sk, 17U, dns_proxy, 53U, 0U, 1U, 1U, 0U, 0U,
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, dns_proxy, 53U, 0U, 1U, 1U, 0U, 0U,
                                        &reason) == REO_ACT_DROP);
     ASSERT_TRUE(reason == REO_DROP_CUT_AND_ESCALATE);
 
@@ -450,6 +457,94 @@ static void test_packet_parser_fragments_and_non_ipv4(void)
     printf("[PASS] test_packet_parser_fragments_and_non_ipv4\n");
 }
 
+static void test_global_enforce_no_self_throttle_and_udp_decay(void)
+{
+    const __be32 web_ip = 0x8C527904U;
+    struct vm_sketch sk = {0};
+    struct vm_enforce_state enf = {0};
+    struct vm_policy pol = {
+        .band = THROTTLE_WEB_ONLY,
+        .max_tcp_udp_conns = 10U,
+        .bucket_threshold = 256U,
+        .bucket_decay_per_sec = 64U,
+        .throttle_bps_limit = 800000ULL, /* 800 Kbps = 100 KB/s */
+        .dns_proxy_ip = 0x0100000AU,
+        ._pad = 0U,
+    };
+    __u32 reason = 0U;
+    __u64 t = 1000000000ULL;
+    reo_enforce_maybe_decay(&enf, t);
+
+    /*
+     * VULN-035 regression: 500 dropped packets (e.g. non-web port 3333) inflate
+     * sk.egress_bytes_ewma, but MUST NOT inflate enf.passed_bytes_ewma.
+     */
+    for (int i = 0; i < 500; i++) {
+        t += 1000000ULL; /* 1 ms apart = 1.2 MB/s of DROPPED attempts */
+        reo_enforce_maybe_decay(&enf, t);
+        reo_sketch_record_pkt(&sk, t, 1200U, web_ip, 3333U, 6U, 0x10U, 1U, 0U, 0U);
+        enum reo_action act = reo_eval_egress_policy(
+            &pol, &enf, 6U, web_ip, 3333U, 0U, 0U, 0U, 0U, 0U, &reason);
+        ASSERT_TRUE(act == REO_ACT_DROP);
+        ASSERT_TRUE(reason == REO_DROP_NON_WEB_PORT);
+        /* Note: reo_enforce_confirm_pass NOT called on DROP */
+    }
+    ASSERT_TRUE((sk.egress_bytes_ewma >> REO_EWMA_FP_SHIFT) > 100000ULL);
+    ASSERT_TRUE(enf.passed_bytes_ewma == 0ULL);
+
+    /* Subsequent valid HTTPS packet passes immediately (no self-throttle lockout). */
+    t += 1000000ULL;
+    reo_enforce_maybe_decay(&enf, t);
+    enum reo_action ok_act = reo_eval_egress_policy(
+        &pol, &enf, 6U, web_ip, 443U, 0U, 1U, 0U, 0U, 0U, &reason);
+    ASSERT_TRUE(ok_act == REO_ACT_PASS);
+    reo_enforce_confirm_pass(&enf, 1200U, 0U, 0U);
+    ASSERT_TRUE(enf.passed_bytes_ewma == (1200ULL << REO_EWMA_FP_SHIFT));
+
+    /*
+     * VULN-034 regression (part A): UDP destinations decay over time instead
+     * of permanently locking out QUIC/NTP.
+     */
+    for (int i = 0; i < 10; i++) {
+        t += 1000000ULL;
+        reo_enforce_maybe_decay(&enf, t);
+        ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, web_ip + (__u32)i, 443U,
+                                           1U, 1U, 0U, 0U, 0U, &reason) == REO_ACT_PASS);
+        reo_enforce_confirm_pass(&enf, 100U, 0U, 1U);
+    }
+    ASSERT_TRUE((enf.udp_dst_ewma >> REO_EWMA_FP_SHIFT) == 10U);
+    /* 11th new UDP destination immediately hits conn cap */
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, web_ip + 99U, 443U,
+                                       1U, 1U, 0U, 0U, 0U, &reason) == REO_ACT_DROP);
+    ASSERT_TRUE(reason == REO_DROP_CONN_CAP);
+
+    /* After 6 seconds idle, udp_dst_ewma decays to 0 -> new UDP flows pass again */
+    t += 6000000000ULL;
+    reo_enforce_maybe_decay(&enf, t);
+    ASSERT_TRUE(enf.udp_dst_ewma == 0U);
+    ASSERT_TRUE(reo_eval_egress_policy(&pol, &enf, 17U, web_ip + 99U, 443U,
+                                       1U, 1U, 0U, 0U, 0U, &reason) == REO_ACT_PASS);
+
+    /*
+     * VULN-034 regression (part B): Cross-CPU TCP SYN + ingress FIN/RST
+     * lifecycle updates active_tcp_conns without underflow or SYN|FIN spoof.
+     */
+    reo_enforce_confirm_pass(&enf, 64U, 1U, 0U);
+    ASSERT_TRUE(enf.active_tcp_conns == 1U);
+    /* Spoofed SYN|FIN and SYN|RST ignored */
+    reo_enforce_on_tcp_close(&enf, 0x03U);
+    reo_enforce_on_tcp_close(&enf, 0x06U);
+    ASSERT_TRUE(enf.active_tcp_conns == 1U);
+    /* Valid FIN from ingress decrements to 0 */
+    reo_enforce_on_tcp_close(&enf, 0x01U);
+    ASSERT_TRUE(enf.active_tcp_conns == 0U);
+    /* Extra RST at 0 never underflows */
+    reo_enforce_on_tcp_close(&enf, 0x04U);
+    ASSERT_TRUE(enf.active_tcp_conns == 0U);
+
+    printf("[PASS] test_global_enforce_no_self_throttle_and_udp_decay\n");
+}
+
 int main(void)
 {
     test_struct_layout_and_abi();
@@ -460,6 +555,7 @@ int main(void)
     test_ingress_icmp_and_conn_lifecycle();
     test_four_band_policy_and_security_fixes();
     test_packet_parser_fragments_and_non_ipv4();
+    test_global_enforce_no_self_throttle_and_udp_decay();
     printf("ALL BPF SKETCH MATH TESTS PASSED.\n");
     return 0;
 }

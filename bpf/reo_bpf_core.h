@@ -20,6 +20,14 @@ struct {
     __type(value, struct vm_sketch);
 } vm_sketch_map SEC(".maps");
 
+/* Global cross-CPU per-VM enforcement state (prevents N*CPU bypass & drop self-lockout). */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, REO_MAX_VMS);
+    __type(key, __u32);
+    __type(value, struct vm_enforce_state);
+} vm_enforce_state_map SEC(".maps");
+
 /* Per-VM 4-band graduated policy & connection/bucket thresholds. */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -129,6 +137,25 @@ reo_lookup_or_init_sketch(__u32 vm_id)
     return sketch;
 }
 
+REO_INLINE struct vm_enforce_state *
+reo_lookup_or_init_enforce(__u32 vm_id, __u64 now_ns)
+{
+    struct vm_enforce_state *enf =
+        bpf_map_lookup_elem(&vm_enforce_state_map, &vm_id);
+    if (!enf) {
+        struct vm_enforce_state init_enf = {
+            .passed_bytes_ewma = 0ULL,
+            .last_decay_ns = now_ns,
+            .active_tcp_conns = 0U,
+            .udp_dst_ewma = 0U,
+        };
+        bpf_map_update_elem(&vm_enforce_state_map, &vm_id, &init_enf,
+                            BPF_NOEXIST);
+        enf = bpf_map_lookup_elem(&vm_enforce_state_map, &vm_id);
+    }
+    return enf;
+}
+
 REO_INLINE enum reo_action
 reo_process_egress_pkt(const void *data,
                        const void *data_end,
@@ -180,8 +207,10 @@ reo_process_egress_pkt(const void *data,
         return REO_ACT_DROP;
     }
 
-    /* Even if sketch lookup/init returns NULL, still run policy enforcement. */
+    /* Even if sketch/enforce lookup returns NULL, still run policy enforcement. */
     struct vm_sketch *sketch = reo_lookup_or_init_sketch(vm_id);
+    struct vm_enforce_state *enf = reo_lookup_or_init_enforce(vm_id, now_ns);
+    reo_enforce_maybe_decay(enf, now_ns);
 
     /* Check DNS-proxy resolved IP map with TTL check. */
     __u8 is_dns_preceded = 0U;
@@ -200,6 +229,8 @@ reo_process_egress_pkt(const void *data,
                               pkt.proto, pkt.tcp_flags, 1U, is_dns_preceded,
                               pkt.is_icmp_unreach);
     }
+    if (pst == REO_PARSE_OK_IP4 && pkt.proto == IPPROTO_TCP)
+        reo_enforce_on_tcp_close(enf, pkt.tcp_flags);
 
     /* Update per-(vm_id, dst_ip) lazy-decay leaky bucket. */
     __u8 bucket_overflow = 0U;
@@ -246,11 +277,12 @@ reo_process_egress_pkt(const void *data,
     __u8 is_new_flow = (pkt.is_new_syn || is_new_udp_dst) ? 1U : 0U;
     __u32 drop_reason = REO_DROP_NONE;
     enum reo_action act = reo_eval_egress_policy(
-        pol, sketch, pkt.proto, pkt.dst_ip, pkt.dst_port, is_new_flow,
+        pol, enf, pkt.proto, pkt.dst_ip, pkt.dst_port, is_new_flow,
         is_dns_preceded, is_allowlisted, is_blocklisted, bucket_overflow,
         &drop_reason);
 
     if (act == REO_ACT_PASS) {
+        reo_enforce_confirm_pass(enf, pkt_len, pkt.is_new_syn, is_new_udp_dst);
         reo_sketch_confirm_egress_pass(sketch, is_new_flow);
     } else {
         if (sketch)
@@ -264,7 +296,8 @@ reo_process_egress_pkt(const void *data,
 
 /*
  * Paired VM ingress handler (attached to host-side tap/veth tc egress = VM ingress).
- * Populates ingress_bytes_ewma, ingress_pkts_ewma, syn_ack_cnt, rst_cnt, and icmp_unreach_cnt.
+ * Populates ingress_bytes_ewma, ingress_pkts_ewma, syn_ack_cnt, rst_cnt, icmp_unreach_cnt,
+ * and updates global cross-CPU active_tcp_conns on inbound FIN/RST.
  */
 REO_INLINE enum reo_action
 reo_process_ingress_pkt(const void *data,
@@ -284,6 +317,11 @@ reo_process_ingress_pkt(const void *data,
         reo_sketch_record_pkt(sketch, now_ns, pkt_len, pkt.src_ip, pkt.src_port,
                               pkt.proto, pkt.tcp_flags, 0U, 0U,
                               pkt.is_icmp_unreach);
+    }
+    if (pst == REO_PARSE_OK_IP4 && pkt.proto == IPPROTO_TCP) {
+        struct vm_enforce_state *enf =
+            bpf_map_lookup_elem(&vm_enforce_state_map, &vm_id);
+        reo_enforce_on_tcp_close(enf, pkt.tcp_flags);
     }
 
     return REO_ACT_PASS;
