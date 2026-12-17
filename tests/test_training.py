@@ -10,10 +10,14 @@ from typing import Any
 import numpy as np
 import pytest
 
-from reo.schema import AbuseCategory, validate_window
+from reo.auditor.jev_client import LocalSecJevClient
+from reo.auditor.sanitizer import AntiJPDHSanitizer
+from reo.engine.scorer import Tier1Scorer
+from reo.schema import AbuseCategory, FEATURE_NAMES, validate_window
 from reo.training import (
     LeakageGateError,
     audit_feature_leakage,
+    audit_pairwise_leakage,
     compute_leakage_score,
     evaluate_predictions,
     fold_local_smote,
@@ -321,6 +325,54 @@ def test_leakage_score_categorical_and_edge_cases() -> None:
     assert l_star_single == pytest.approx(0.0)
 
 
+def test_leakage_zero_inflated_96_4_and_mixed_dtype_and_pairwise() -> None:
+    rng = np.random.default_rng(7)
+    # 96% benign = 0.0, 4% malicious = 1..100 -> must score L*(f) == 1.0 (VULN-019)
+    y_96 = np.array([0] * 960 + [1] * 40)
+    f_96 = np.concatenate([np.zeros(960), np.linspace(1.0, 100.0, 40)])
+    l_raw_96, l_star_96 = compute_leakage_score(f_96, y_96, n_bins=20)
+    assert l_raw_96 == pytest.approx(1.0)
+    assert l_star_96 == pytest.approx(1.0)
+
+    # 92% benign = 0.0, 8% malicious = 1..100 -> L*(f) == 1.0
+    y_92 = np.array([0] * 920 + [1] * 80)
+    f_92 = np.concatenate([np.zeros(920), np.linspace(1.0, 100.0, 80)])
+    _, l_star_92 = compute_leakage_score(f_92, y_92, n_bins=20)
+    assert l_star_92 == pytest.approx(1.0)
+
+    # All-non-finite NaN / +inf / -inf must map to distinct bins, not collapse to 1 bin
+    f_nonfinite = np.array([np.nan, np.nan, np.inf, np.inf, -np.inf, -np.inf])
+    y_nf = np.array([0, 0, 1, 1, 1, 1])
+    _, l_star_nf = compute_leakage_score(f_nonfinite, y_nf)
+    assert l_star_nf == pytest.approx(1.0)
+
+    # Mixed-dtype matrix: pure Gaussian noise alongside a string column must NOT score 1.0
+    noise_col = rng.normal(0.0, 1.0, size=300)
+    cat_col = np.array(["a" if i % 2 == 0 else "b" for i in range(300)])
+    y_mix = rng.integers(0, 2, size=300)
+    X_mix = [[float(noise_col[i]), cat_col[i]] for i in range(300)]
+    rep = audit_feature_leakage(X_mix, y_mix, ["gauss_noise", "str_col"], threshold=0.85)
+    assert rep.results[0].l_star < 0.35
+    assert rep.passed
+
+    # Pairwise interaction leak: f1 - f2 > 0 determines label while marginals have low L*
+    n_pair = 800
+    f1 = rng.uniform(0.0, 1.0, size=n_pair)
+    f2 = rng.uniform(0.0, 1.0, size=n_pair)
+    y_pair = (f1 > f2).astype(int)
+    _, l1 = compute_leakage_score(f1, y_pair)
+    _, l2 = compute_leakage_score(f2, y_pair)
+    assert max(l1, l2) < 0.70
+    pair_findings = audit_pairwise_leakage(
+        np.column_stack([f1, f2, rng.normal(size=n_pair)]),
+        y_pair,
+        ["f1", "f2", "noise"],
+        threshold=0.85,
+    )
+    assert len(pair_findings) == 1
+    assert {pair_findings[0].feature_i, pair_findings[0].feature_j} == {"f1", "f2"}
+
+
 def test_temporal_holdout_split_strict_ordering() -> None:
     windows, labels = _build_synthetic_windows(n_total=120, seed=11)
     # Shuffle windows completely to verify temporal_holdout_split sorts by envelope.window_start_ms
@@ -338,6 +390,41 @@ def test_temporal_holdout_split_strict_ordering() -> None:
     assert max(train_ts) < min(test_ts)
     assert train_ts == sorted(train_ts)
     assert test_ts == sorted(test_ts)
+
+
+def test_temporal_holdout_split_large_ties_and_vm_grouping() -> None:
+    windows, labels = _build_synthetic_windows(n_total=100, seed=19)
+    # Force a 40% timestamp tie block spanning across the 70% boundary (indices 50..90)
+    for i in range(100):
+        if i < 50:
+            windows[i]["envelope"]["window_start_ms"] = 1_000 + i
+        elif i < 90:
+            windows[i]["envelope"]["window_start_ms"] = 2_000
+        else:
+            windows[i]["envelope"]["window_start_ms"] = 3_000 + i
+
+    tr_idx, te_idx = temporal_holdout_split(windows, labels, train_frac=0.7)
+    train_ts = [windows[i]["envelope"]["window_start_ms"] for i in tr_idx]
+    test_ts = [windows[i]["envelope"]["window_start_ms"] for i in te_idx]
+    assert max(train_ts) < min(test_ts)
+
+    # All identical timestamps must raise ValueError instead of silently leaking present/future
+    same_ts_windows = [
+        {**w, "envelope": {**w["envelope"], "window_start_ms": 5_000}} for w in windows[:20]
+    ]
+    with pytest.raises(ValueError, match="identical window_start_ms"):
+        temporal_holdout_split(same_ts_windows)
+
+    # vm_id group disjointness when group_by_vm=True
+    for idx, w in enumerate(windows):
+        w["envelope"]["vm_id"] = f"vm-{idx % 10:02d}"
+    g_tr, g_te = temporal_holdout_split(windows, labels, train_frac=0.7, group_by_vm=True)
+    tr_vms = {windows[i]["envelope"]["vm_id"] for i in g_tr}
+    te_vms = {windows[i]["envelope"]["vm_id"] for i in g_te}
+    assert tr_vms.isdisjoint(te_vms)
+    assert max(windows[i]["envelope"]["window_start_ms"] for i in g_tr) < min(
+        windows[i]["envelope"]["window_start_ms"] for i in g_te
+    )
 
 
 def test_leave_one_abuse_class_out_excludes_held_out_from_train() -> None:
@@ -420,8 +507,8 @@ def test_train_and_validate_tier1_end_to_end_and_gates(tmp_path: Path) -> None:
         categories=categories,
         leakage_threshold=0.85,
         min_mcc=0.60,
-        max_benign_fpr=0.02,
-        max_latency_us=250.0,
+        max_benign_fpr=0.005,
+        max_latency_us=50.0,
     )
 
     assert result.promoted is True, f"Unexpected gate failures: {result.gate_failures}"
@@ -429,19 +516,55 @@ def test_train_and_validate_tier1_end_to_end_and_gates(tmp_path: Path) -> None:
     assert result.promoted_model is not None
     assert result.isolation_forest_model is not None
     assert result.temporal_gbdt_metrics.mcc >= 0.60
-    assert result.temporal_gbdt_metrics.benign_fpr <= 0.02
-    assert result.latency_benchmark.single_vm_us_p95 <= 250.0
+    assert result.temporal_gbdt_metrics.benign_fpr <= 0.005
+    # IsolationForest fitted on benign-only must maintain low benign FPR (< 5%, not 45%)
+    assert result.temporal_if_metrics.benign_fpr < 0.05
+    assert result.latency_benchmark.single_vm_us_p95 <= 50.0
     assert len(result.unseen_attack_results) == 4
     for fold in result.unseen_attack_results:
         assert fold.gbdt_metrics is not None
         assert fold.isolation_forest_metrics is not None
 
     artifact_path = result.save_promoted_artifact(tmp_path)
-    assert artifact_path.exists()
-    assert (tmp_path / "tier1_isolation_forest.pkl").exists()
+    assert artifact_path.name == "tier1_lgbm.json" and artifact_path.exists()
+    assert (tmp_path / "tier1_lgbm.txt").exists()
+    assert (tmp_path / "tier1_scorer.json").exists()
     assert (tmp_path / "tier1_metadata.json").exists()
+    assert not list(tmp_path.glob("*.pkl")), "Pickle artifacts must never be written"
 
-    # Verify gate blocks promotion when MCC gate fails (e.g. noisy labels)
+    # Verify LightGBM JSON dump compatibility (Go daemon / compiled tree walker)
+    lgb_dump = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert lgb_dump["objective"].startswith("binary")
+    assert len(lgb_dump["tree_info"]) == 40
+
+    # Verify Tier1Scorer loads pure-JSON bundle cleanly
+    loaded_scorer = Tier1Scorer.load(tmp_path / "tier1_scorer.json")
+    assert loaded_scorer.score_window(windows[0]).p_abuse >= 0.0
+
+    # Verify unseen-attack gate failure blocks promotion when a class is unlearnable from others
+    adv_windows = [json.loads(json.dumps(w)) for w in windows]
+    adv_cats = list(categories)
+    # Replace one attack class's features with benign-looking features so unseen recall drops to ~0
+    benign_template = next(w for w, c in zip(windows, categories) if c == AbuseCategory.BENIGN.value)
+    for i, c in enumerate(adv_cats):
+        if c == AbuseCategory.C2_BEACON.value:
+            env = adv_windows[i]["envelope"]
+            adv_windows[i] = json.loads(json.dumps(benign_template))
+            adv_windows[i]["envelope"] = env
+    unseen_blocked = train_and_validate_tier1(
+        adv_windows,
+        adv_cats,
+        categories=adv_cats,
+        min_unseen_attack_recall=0.90,
+        min_per_class_recall=0.10,
+        min_mcc=0.50,
+        max_benign_fpr=0.05,
+    )
+    assert unseen_blocked.promoted is False
+    assert unseen_blocked.promoted_model is None
+    assert any("unseen_attack" in f for f in unseen_blocked.gate_failures)
+
+    # Verify gate blocks promotion when MCC gate fails
     noisy_cats = list(categories)
     for idx in range(0, len(noisy_cats), 6):
         noisy_cats[idx] = (
@@ -463,7 +586,7 @@ def test_train_and_validate_tier1_end_to_end_and_gates(tmp_path: Path) -> None:
         blocked.save_promoted_artifact(tmp_path / "blocked")
 
 
-def test_hbm_gpu_distillation_notebook_valid_json_and_python_ast() -> None:
+def test_hbm_gpu_distillation_notebook_valid_json_and_python_ast(tmp_path: Path) -> None:
     assert NOTEBOOK_PATH.exists(), f"Missing notebook at {NOTEBOOK_PATH}"
     nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
 
@@ -487,11 +610,71 @@ def test_hbm_gpu_distillation_notebook_valid_json_and_python_ast() -> None:
         "flash_attention_2",
         "sdpa",
         "torch.compile",
+        "GradScaler",
+        "use_cache",
+        "get_peft_model_state_dict",
+        "set_peft_model_state_dict",
+        "REO_AUDIT_CONTEXT_V1",
         "SecJevSinglePassModel",
         "kl_div",
         "assert_zero_raw_guest_strings",
         "secjev_heads.pt",
         "secjev_distilled.onnx",
-        "secjev_linear_head.json",
+        "secjev_head.json",
     ):
         assert required_token in combined, f"Notebook missing required token: {required_token}"
+
+    # Execute notebook's sanitizer, prompt formatter, and 42-feature secjev_head.json exporter
+    # and verify exact interoperability with AntiJPDHSanitizer and LocalSecJevClient!
+    ns: dict[str, Any] = {"np": np, "math": __import__("math"), "re": __import__("re"), "Any": Any}
+    cell5_src = "".join(code_cells[2]["source"]).split("if CFG.data_path")[0]
+    cell7_src = "".join(code_cells[3]["source"]).split("for rec in RAW_RECORDS:")[0]
+    exec(cell5_src, ns)
+    exec(cell7_src, ns)
+
+    recs = ns["generate_synthetic_reo_dataset"](120, seed=42)
+    san = ns["sanitize_and_quantize_window"](recs[0]["window"])
+    prompt = ns["format_secjev_prompt"](san)
+    assert prompt.startswith("REO_AUDIT_CONTEXT_V1\nschema_version=0.1.0\n")
+    AntiJPDHSanitizer().assert_zero_raw_guest_strings(prompt)
+
+    # Export secjev_head.json over all 42 FEATURE_NAMES and load via LocalSecJevClient
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
+
+    X_42 = np.array(
+        [
+            [
+                ns["TLS_CLUSTER_STATE_MAP"].get(str(r["window"][s][k]), 0.0)
+                if k == "tls_hdbscan_cluster_state"
+                else float(r["window"][s][k])
+                for s, k in ns["FEATURE_SPECS_42"]
+            ]
+            for r in recs
+        ],
+        dtype=np.float64,
+    )
+    y_bin = np.array([r["label"] for r in recs], dtype=np.int64)
+    scaler = StandardScaler()
+    Xs = scaler.fit_transform(X_42)
+    clf = LogisticRegression(max_iter=500).fit(Xs, y_bin)
+    head_path = tmp_path / "secjev_head.json"
+    head_path.write_text(
+        json.dumps(
+            {
+                "format": "secjev_linear_head_v1",
+                "feature_names": list(FEATURE_NAMES),
+                "mean": scaler.mean_.tolist(),
+                "std": np.where(scaler.scale_ > 1e-9, scaler.scale_, 1.0).tolist(),
+                "binary_weights": clf.coef_[0].tolist(),
+                "binary_bias": float(clf.intercept_[0]),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = LocalSecJevClient(tmp_path)
+    ctx = AntiJPDHSanitizer().sanitize(recs[0]["window"])
+    judgment = client.judge(ctx)
+    assert 0.0 <= judgment.p_malicious <= 1.0
+    assert "secjev_head.json" in judgment.backend

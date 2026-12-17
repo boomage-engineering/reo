@@ -58,8 +58,33 @@ class LeakageReport:
         )
 
 
+def _try_coerce_numeric(arr: np.ndarray) -> np.ndarray | None:
+    """Convert object/string arrays to float64 if every element represents a float or bool."""
+    if np.issubdtype(arr.dtype, np.number) or np.issubdtype(arr.dtype, np.bool_):
+        return arr.astype(np.float64, copy=False)
+
+    out = np.empty(len(arr), dtype=np.float64)
+    for i, item in enumerate(arr):
+        if item is None:
+            out[i] = np.nan
+            continue
+        if isinstance(item, bool):
+            out[i] = 1.0 if item else 0.0
+            continue
+        try:
+            out[i] = float(item)
+        except (TypeError, ValueError):
+            return None
+    return out
+
+
 def _discretize_feature(feature_values: Sequence[Any] | np.ndarray, n_bins: int) -> np.ndarray:
-    """Discretize continuous numeric features into quantile bins; keep discrete/categorical exact."""
+    """Discretize continuous numeric features into quantile bins while isolating point masses.
+
+    Point-mass values that appear at multiple quantile boundaries (e.g. zero-inflated features
+    where >= 95% of samples are 0.0) are isolated into exact dedicated bins before quantile-binning
+    the remaining continuous tail so deterministic sparse leaks cannot collapse into one bin.
+    """
     if n_bins < 2:
         raise ValueError(f"n_bins must be >= 2, got {n_bins}")
 
@@ -67,41 +92,58 @@ def _discretize_feature(feature_values: Sequence[Any] | np.ndarray, n_bins: int)
     if arr.ndim != 1:
         raise ValueError(f"feature_values must be 1D, got shape {arr.shape}")
 
-    # Attempt numeric interpretation (bools treated as discrete ints)
-    is_numeric = np.issubdtype(arr.dtype, np.number) or np.issubdtype(arr.dtype, np.bool_)
-    if not is_numeric:
+    vals = _try_coerce_numeric(arr)
+    if vals is None:
         _, inv = np.unique(arr.astype(str), return_inverse=True)
         return inv
 
-    vals = arr.astype(np.float64, copy=False)
     finite_mask = np.isfinite(vals)
     finite_vals = vals[finite_mask]
 
     bin_ids = np.empty(len(vals), dtype=np.int64)
-    if len(finite_vals) == 0:
-        bin_ids.fill(0)
-        return bin_ids
+    next_bin = 0
 
-    unique_finite = np.unique(finite_vals)
-    if len(unique_finite) <= n_bins:
-        # Discrete / low-cardinality feature: bin by exact unique values
-        finite_bins = np.searchsorted(unique_finite, finite_vals)
-        next_bin = len(unique_finite)
-    else:
-        # Continuous feature: quantile binning using unique quantile boundaries
-        quantiles = np.linspace(0.0, 1.0, n_bins + 1)
-        edges = np.unique(np.quantile(finite_vals, quantiles))
-        if len(edges) <= 2:
-            finite_bins = np.zeros(len(finite_vals), dtype=np.int64)
-            next_bin = 1
+    if len(finite_vals) > 0:
+        unique_finite = np.unique(finite_vals)
+        if len(unique_finite) <= n_bins:
+            finite_bins = np.searchsorted(unique_finite, finite_vals)
+            next_bin = len(unique_finite)
         else:
-            interior = edges[1:-1]
-            finite_bins = np.searchsorted(interior, finite_vals, side="right")
-            next_bin = len(interior) + 1
+            raw_quantiles = np.quantile(finite_vals, np.linspace(0.0, 1.0, n_bins + 1))
+            q_vals, q_counts = np.unique(raw_quantiles, return_counts=True)
+            point_masses = q_vals[q_counts >= 2]
 
-    bin_ids[finite_mask] = finite_bins
+            finite_bins = np.empty(len(finite_vals), dtype=np.int64)
+            tail_mask = np.ones(len(finite_vals), dtype=bool)
+            for pm in point_masses:
+                pm_mask = finite_vals == pm
+                finite_bins[pm_mask] = next_bin
+                tail_mask &= ~pm_mask
+                next_bin += 1
+
+            tail_vals = finite_vals[tail_mask]
+            if len(tail_vals) > 0:
+                tail_unique = np.unique(tail_vals)
+                if len(tail_unique) <= n_bins:
+                    tail_bins = np.searchsorted(tail_unique, tail_vals)
+                    tail_bin_count = len(tail_unique)
+                else:
+                    tail_edges = np.unique(
+                        np.quantile(tail_vals, np.linspace(0.0, 1.0, n_bins + 1))
+                    )
+                    if len(tail_edges) <= 2:
+                        tail_bins = np.zeros(len(tail_vals), dtype=np.int64)
+                        tail_bin_count = 1
+                    else:
+                        interior = tail_edges[1:-1]
+                        tail_bins = np.searchsorted(interior, tail_vals, side="right")
+                        tail_bin_count = len(interior) + 1
+                finite_bins[tail_mask] = next_bin + tail_bins
+                next_bin += tail_bin_count
+
+        bin_ids[finite_mask] = finite_bins
+
     if not np.all(finite_mask):
-        # Assign NaN / +inf / -inf to dedicated non-finite bins
         nan_mask = np.isnan(vals)
         posinf_mask = np.isposinf(vals)
         neginf_mask = np.isneginf(vals)
@@ -146,22 +188,19 @@ def compute_leakage_score(
     class_counts = np.bincount(y_inv)
     p_maj = float(np.max(class_counts) / n_samples)
 
-    # Degenerate single-class labels: lookup accuracy equals p_maj == 1.0, normalized leakage is 0.0
     if p_maj >= 1.0 - 1e-12:
         return 1.0, 0.0
 
     bin_ids = _discretize_feature(feature_values, n_bins=n_bins)
-    _, bin_inv = np.unique(bin_inv := bin_ids, return_inverse=True)
+    _, bin_inv = np.unique(bin_ids, return_inverse=True)
     n_unique_bins = int(np.max(bin_inv)) + 1
     n_classes = len(class_counts)
 
-    # Accumulate (bin, class) contingency matrix in O(N)
     flat_idx = bin_inv * n_classes + y_inv
     contingency = np.bincount(flat_idx, minlength=n_unique_bins * n_classes).reshape(
         n_unique_bins, n_classes
     )
 
-    # L(f) = sum_v (n_v / N) * max_c p(y=c | f=v) = sum_v max_c count(v, c) / N
     l_raw = float(np.sum(np.max(contingency, axis=1)) / n_samples)
     l_star = float((l_raw - p_maj) / (1.0 - p_maj))
     l_star = float(np.clip(l_star, 0.0, 1.0))
@@ -184,7 +223,7 @@ def audit_feature_leakage(
     and is not present in `whitelisted`. When `strict=True`, raises
     `LeakageGateError` if any unwhitelisted leaked feature is found.
     """
-    X_arr = np.asarray(X)
+    X_arr = X if isinstance(X, np.ndarray) else np.asarray(X, dtype=object)
     y_arr = np.asarray(y)
     if X_arr.ndim != 2:
         raise ValueError(f"X must be 2D, got shape {X_arr.shape}")
@@ -257,3 +296,95 @@ def audit_feature_leakage(
             f"{report.summary()}"
         )
     return report
+
+
+@dataclass(frozen=True)
+class PairwiseLeakageResult:
+    """Pairwise interaction leakage result for a feature pair (f_i, f_j)."""
+
+    feature_i: str
+    feature_j: str
+    index_i: int
+    index_j: int
+    l_raw_pair: float
+    l_star_pair: float
+    marginal_max_l_star: float
+    interaction_gain: float
+
+
+def audit_pairwise_leakage(
+    X: np.ndarray | Sequence[Sequence[Any]],
+    y: Sequence[int] | np.ndarray,
+    feature_names: Sequence[str],
+    threshold: float = 0.85,
+    *,
+    min_interaction_gain: float = 0.15,
+    n_bins_2d: int | None = None,
+) -> list[PairwiseLeakageResult]:
+    """Detect two-feature interaction leaks (e.g., f_i - f_j encoding label) missed by 1D L*(f).
+
+    Bins each feature into coarse quantile bins (scaled to sqrt(N/25) to prevent sparse-cell
+    overfitting) and flags pairs where 2D lookup L*(f_i, f_j) > `threshold` AND exceeds
+    the strongest single-feature L*(f) by at least `min_interaction_gain`.
+    """
+    X_arr = X if isinstance(X, np.ndarray) else np.asarray(X, dtype=object)
+    y_arr = np.asarray(y)
+    n_samples, n_features = X_arr.shape
+    if len(feature_names) != n_features:
+        raise ValueError("feature_names length mismatch")
+    if len(y_arr) != n_samples or n_samples < 20:
+        return []
+
+    _, y_inv = np.unique(y_arr, return_inverse=True)
+    class_counts = np.bincount(y_inv)
+    n_classes = len(class_counts)
+    p_maj = float(np.max(class_counts) / n_samples)
+    if p_maj >= 1.0 - 1e-12:
+        return []
+
+    bins_2d = (
+        n_bins_2d
+        if n_bins_2d is not None
+        else max(6, min(12, int(np.sqrt(n_samples / 8.0))))
+    )
+    discretized: list[np.ndarray] = []
+    marginal_l_star: list[float] = []
+    for idx in range(n_features):
+        col = X_arr[:, idx]
+        b = _discretize_feature(col, n_bins=bins_2d)
+        _, b_inv = np.unique(b, return_inverse=True)
+        discretized.append(b_inv)
+        _, l_star_1d = compute_leakage_score(col, y_arr, n_bins=bins_2d)
+        marginal_l_star.append(l_star_1d)
+
+    findings: list[PairwiseLeakageResult] = []
+    for i in range(n_features):
+        bi = discretized[i]
+        ni = int(np.max(bi)) + 1
+        for j in range(i + 1, n_features):
+            bj = discretized[j]
+            nj = int(np.max(bj)) + 1
+            pair_bin = bi * nj + bj
+            flat_idx = pair_bin * n_classes + y_inv
+            contingency = np.bincount(flat_idx, minlength=ni * nj * n_classes).reshape(
+                ni * nj, n_classes
+            )
+            l_raw_pair = float(np.sum(np.max(contingency, axis=1)) / n_samples)
+            l_star_pair = float(np.clip((l_raw_pair - p_maj) / (1.0 - p_maj), 0.0, 1.0))
+            marg_max = max(marginal_l_star[i], marginal_l_star[j])
+            gain = l_star_pair - marg_max
+            if l_star_pair > threshold and gain >= min_interaction_gain:
+                findings.append(
+                    PairwiseLeakageResult(
+                        feature_i=feature_names[i],
+                        feature_j=feature_names[j],
+                        index_i=i,
+                        index_j=j,
+                        l_raw_pair=l_raw_pair,
+                        l_star_pair=l_star_pair,
+                        marginal_max_l_star=marg_max,
+                        interaction_gain=gain,
+                    )
+                )
+    findings.sort(key=lambda r: r.l_star_pair, reverse=True)
+    return findings

@@ -4,7 +4,9 @@ from reo.training.leakage import (
     FeatureLeakageResult,
     LeakageGateError,
     LeakageReport,
+    PairwiseLeakageResult,
     audit_feature_leakage,
+    audit_pairwise_leakage,
     compute_leakage_score,
 )
 from reo.training.splits import (
@@ -28,9 +30,11 @@ __all__ = [
     "LatencyBenchmark",
     "LeakageGateError",
     "LeakageReport",
+    "PairwiseLeakageResult",
     "TrainingResult",
     "UnseenAttackFoldResult",
     "audit_feature_leakage",
+    "audit_pairwise_leakage",
     "benchmark_tier1_cpu_latency",
     "compute_leakage_score",
     "evaluate_predictions",
