@@ -158,7 +158,7 @@ def demo_part_b_periodic_jev_grading() -> None:
 
 
 def demo_part_c_vuln_critic_proofs() -> None:
-    banner("PART C: Live Vuln-Critic & Full-Codebase Audit Exploit Defenses (6/33 Highlights)")
+    banner("PART C: Live Exploit & Security Audit Defenses (6/37 Highlights)")
 
     # 1. VULN-027 & VULN-028: DNS CNAME Reputation Forgery + Unsolicited A + 136-Year TTL Clamp
     correlator = DNSIPCorrelator(max_ttl_s=3600)

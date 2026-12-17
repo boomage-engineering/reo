@@ -24,7 +24,7 @@ step "2/4" "Tier 1 — Go Trust Scorer (< 1 us/VM, 0 allocs/op, Zero GPUs)"
 step "3/4" "End-to-End — 4-Band EMA Trust, Periodic Jev Grading & Live Exploit Defenses"
 "$PY" examples/showcase.py
 
-step "4/4" "Unified CLI — 500-VM Fleet Simulation Snapshot"
-"$PY" -m reo simulate --n-vms 200 --abuse-rate 0.02 --n-windows 8
+step "4/4" "Unified CLI — 250-VM Fleet Simulation Snapshot"
+"$PY" -m reo simulate --n-vms 250 --abuse-rate 0.008 --n-windows 8
 
 printf "\n\033[1mDemo complete.\033[0m See adoption-guide/README.md and VULN_TRACKER.md (37/37 closed).\n"
