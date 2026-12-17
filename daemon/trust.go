@@ -5,6 +5,18 @@ import (
 	"sync"
 )
 
+const (
+	// DefaultMaxVMs is the default bounded LRU capacity for per-VM trust states,
+	// preventing unbounded host memory growth under ephemeral VM churn.
+	DefaultMaxVMs = 65536
+
+	// DefaultAlphaDown is the fast EMA decay factor when instantaneous trust drops (s_t < T_{t-1}).
+	DefaultAlphaDown = 0.50
+
+	// DefaultAlphaUp is the slow EMA recovery factor when instantaneous trust rises (s_t > T_{t-1}).
+	DefaultAlphaUp = 0.90
+)
+
 // EnforcementBand represents the 4-band graduated enforcement policy matching
 // `enum reo_enforcement_band` in bpf/reo_common.h and `EnforcementBand` in reo/schema.py.
 type EnforcementBand uint32
@@ -48,9 +60,9 @@ func BandFromTrust(trust float64) EnforcementBand {
 
 // TenantContext holds closed-enum account metadata for trust prior initialization (zero guest strings).
 type TenantContext struct {
-	PlanTier                 string // "anonymous", "free", "pro", "enterprise"
-	AccountAgeBucket         string // "lt_1h", "1h_24h", "1d_7d", "7d_30d", "gt_30d"
-	PriorCleanWindowsBucket  string // "0", "1_10", "11_100", "gt_100"
+	PlanTier                string // "anonymous", "free", "pro", "enterprise"
+	AccountAgeBucket        string // "lt_1h", "1h_24h", "1d_7d", "7d_30d", "gt_30d"
+	PriorCleanWindowsBucket string // "0", "1_10", "11_100", "gt_100"
 }
 
 // PriorFromTenant computes account-level trust prior T_0 matching `reo/engine/trust.py`:
@@ -86,7 +98,7 @@ func PriorFromTenant(tc *TenantContext) float64 {
 		}
 		return 0.50
 	default: // "free" or fallback
-		if (age != "lt_1h" && age != "1h_24h") || clean == "11_100" || clean == "gt_100" {
+		if (age == "1d_7d" || age == "7d_30d" || age == "gt_30d") || clean == "11_100" || clean == "gt_100" {
 			return 0.70
 		}
 		return 0.50
@@ -103,6 +115,12 @@ type TrustState struct {
 	WindowsSeen       uint64
 	SafetyFuseTripped bool
 	LastUpdatedNS     int64
+}
+
+type trustEntry struct {
+	state TrustState
+	prev  *trustEntry
+	next  *trustEntry
 }
 
 // TrustUpdate holds the zero-allocation snapshot produced by TrustTracker.UpdateFromInput.
@@ -125,20 +143,62 @@ type TrustUpdate struct {
 	BarredMask         uint16
 }
 
-// TrustTracker maintains per-VM continuous EMA Trust State: T_t = alpha * T_{t-1} + (1 - alpha) * s_t.
+// TrustTracker maintains bounded per-VM continuous asymmetric EMA Trust State:
+// T_t = alpha * T_{t-1} + (1 - alpha) * s_t, using alphaDown when s_t < T_{t-1} and alphaUp otherwise.
 type TrustTracker struct {
 	mu                  sync.RWMutex
 	scorer              *Tier1Scorer
-	alpha               float64
+	alphaDown           float64
+	alphaUp             float64
 	severeOverflowCount uint32
-	states              map[string]TrustState
+	maxVMs              int
+	states              map[string]*trustEntry
+	head                *trustEntry // most recently updated
+	tail                *trustEntry // least recently updated
 	scratchScore        ScoringResult
 }
 
-// NewTrustTracker creates a TrustTracker with default alpha=0.70 and severeOverflowCount=3.
+// NewTrustTracker creates a TrustTracker using asymmetric EMA defaults (alphaDown=0.50, alphaUp=0.90)
+// and DefaultMaxVMs (65536). If alpha != 0.70, alphaDown=min(alpha, 0.50) and alphaUp=max(alpha, 0.90).
 func NewTrustTracker(scorer *Tier1Scorer, alpha float64, severeOverflowCount uint32) (*TrustTracker, error) {
 	if alpha < 0.0 || alpha > 1.0 {
 		return nil, fmt.Errorf("daemon: alpha must be in [0, 1], got %v", alpha)
+	}
+	aDown, aUp := DefaultAlphaDown, DefaultAlphaUp
+	if alpha != 0.70 {
+		if alpha < aDown {
+			aDown = alpha
+		}
+		if alpha > aUp {
+			aUp = alpha
+		}
+	}
+	return NewTrustTrackerAsymmetric(scorer, aDown, aUp, severeOverflowCount, DefaultMaxVMs)
+}
+
+// NewTrustTrackerWithMaxVMs creates a bounded-LRU TrustTracker with default asymmetric EMA rates.
+func NewTrustTrackerWithMaxVMs(scorer *Tier1Scorer, alpha float64, severeOverflowCount uint32, maxVMs int) (*TrustTracker, error) {
+	t, err := NewTrustTracker(scorer, alpha, severeOverflowCount)
+	if err != nil {
+		return nil, err
+	}
+	if maxVMs <= 0 {
+		return nil, fmt.Errorf("daemon: maxVMs must be > 0, got %d", maxVMs)
+	}
+	t.maxVMs = maxVMs
+	return t, nil
+}
+
+// NewTrustTrackerAsymmetric creates a bounded-LRU TrustTracker with explicit asymmetric EMA rates.
+func NewTrustTrackerAsymmetric(scorer *Tier1Scorer, alphaDown, alphaUp float64, severeOverflowCount uint32, maxVMs int) (*TrustTracker, error) {
+	if alphaDown < 0.0 || alphaDown > 1.0 {
+		return nil, fmt.Errorf("daemon: alphaDown must be in [0, 1], got %v", alphaDown)
+	}
+	if alphaUp < 0.0 || alphaUp > 1.0 {
+		return nil, fmt.Errorf("daemon: alphaUp must be in [0, 1], got %v", alphaUp)
+	}
+	if maxVMs <= 0 {
+		return nil, fmt.Errorf("daemon: maxVMs must be > 0, got %d", maxVMs)
 	}
 	if scorer == nil {
 		scorer = NewTier1Scorer(nil)
@@ -146,17 +206,41 @@ func NewTrustTracker(scorer *Tier1Scorer, alpha float64, severeOverflowCount uin
 	if severeOverflowCount == 0 {
 		severeOverflowCount = 3
 	}
+	initCap := 64
+	if maxVMs < initCap {
+		initCap = maxVMs
+	}
 	return &TrustTracker{
 		scorer:              scorer,
-		alpha:               alpha,
+		alphaDown:           alphaDown,
+		alphaUp:             alphaUp,
 		severeOverflowCount: severeOverflowCount,
-		states:              make(map[string]TrustState, 64),
+		maxVMs:              maxVMs,
+		states:              make(map[string]*trustEntry, initCap),
 	}, nil
 }
 
-// Alpha returns the configured EMA smoothing factor.
-func (t *TrustTracker) Alpha() float64 {
-	return t.alpha
+// AlphaDown returns the EMA decay factor used when s_t < T_{t-1}.
+func (t *TrustTracker) AlphaDown() float64 {
+	return t.alphaDown
+}
+
+// AlphaUp returns the EMA recovery factor used when s_t >= T_{t-1}.
+func (t *TrustTracker) AlphaUp() float64 {
+	return t.alphaUp
+}
+
+// MaxVMs returns the bounded LRU capacity.
+func (t *TrustTracker) MaxVMs() int {
+	return t.maxVMs
+}
+
+// Len returns the number of currently tracked VMs.
+func (t *TrustTracker) Len() int {
+	t.mu.RLock()
+	n := len(t.states)
+	t.mu.RUnlock()
+	return n
 }
 
 // Scorer returns the underlying Tier1Scorer.
@@ -167,7 +251,11 @@ func (t *TrustTracker) Scorer() *Tier1Scorer {
 // GetState returns the current TrustState for vmID, if present.
 func (t *TrustTracker) GetState(vmID string) (TrustState, bool) {
 	t.mu.RLock()
-	st, ok := t.states[vmID]
+	ent, ok := t.states[vmID]
+	var st TrustState
+	if ok {
+		st = ent.state
+	}
 	t.mu.RUnlock()
 	return st, ok
 }
@@ -177,21 +265,83 @@ func (t *TrustTracker) Reset(vmID string) {
 	t.mu.Lock()
 	if vmID == "" {
 		clear(t.states)
-	} else {
+		t.head = nil
+		t.tail = nil
+	} else if ent, ok := t.states[vmID]; ok {
+		t.unlink(ent)
 		delete(t.states, vmID)
 	}
 	t.mu.Unlock()
+}
+
+// EvictStale removes entries whose LastUpdatedNS is older than nowNS - maxAgeNS, returning the evicted count.
+func (t *TrustTracker) EvictStale(maxAgeNS int64, nowNS int64) int {
+	if maxAgeNS <= 0 {
+		return 0
+	}
+	cutoff := nowNS - maxAgeNS
+	t.mu.Lock()
+	evicted := 0
+	for ent := t.tail; ent != nil; {
+		prev := ent.prev
+		if ent.state.LastUpdatedNS < cutoff {
+			t.unlink(ent)
+			delete(t.states, ent.state.VMID)
+			evicted++
+		} else {
+			// Walk from LRU tail; entries may not be strictly monotonic if caller supplies out-of-order nowNS,
+			// so continue checking or stop only when timestamps are monotonic. Continuing is safe and O(evicted) in normal use.
+		}
+		ent = prev
+	}
+	t.mu.Unlock()
+	return evicted
 }
 
 // SnapshotAll returns a copy of all active VM trust states.
 func (t *TrustTracker) SnapshotAll() map[string]TrustState {
 	t.mu.RLock()
 	out := make(map[string]TrustState, len(t.states))
-	for k, v := range t.states {
-		out[k] = v
+	for k, ent := range t.states {
+		out[k] = ent.state
 	}
 	t.mu.RUnlock()
 	return out
+}
+
+func (t *TrustTracker) moveToFront(ent *trustEntry) {
+	if t.head == ent {
+		return
+	}
+	t.unlink(ent)
+	t.pushFront(ent)
+}
+
+func (t *TrustTracker) pushFront(ent *trustEntry) {
+	ent.prev = nil
+	ent.next = t.head
+	if t.head != nil {
+		t.head.prev = ent
+	}
+	t.head = ent
+	if t.tail == nil {
+		t.tail = ent
+	}
+}
+
+func (t *TrustTracker) unlink(ent *trustEntry) {
+	if ent.prev != nil {
+		ent.prev.next = ent.next
+	} else if t.head == ent {
+		t.head = ent.next
+	}
+	if ent.next != nil {
+		ent.next.prev = ent.prev
+	} else if t.tail == ent {
+		t.tail = ent.prev
+	}
+	ent.prev = nil
+	ent.next = nil
 }
 
 func isSevereLeakyBucketOverflow(in *HeuristicInput, eval *HeuristicEval, severeCount uint32) bool {
@@ -236,7 +386,7 @@ func (t *TrustTracker) UpdateFromInput(
 	t.scorer.Score(in, &t.scratchScore)
 	sT := clamp01(t.scratchScore.St)
 
-	state, exists := t.states[vmID]
+	ent, exists := t.states[vmID]
 	var t0, tPrev float64
 	var prevBand EnforcementBand
 	var windowsSeen uint64
@@ -245,19 +395,26 @@ func (t *TrustTracker) UpdateFromInput(
 		tPrev = t0
 		prevBand = BandFromTrust(t0)
 	} else {
-		t0 = state.TrustPriorT0
-		tPrev = state.TrustEMATt
-		prevBand = state.Band
-		windowsSeen = state.WindowsSeen
+		t0 = ent.state.TrustPriorT0
+		tPrev = ent.state.TrustEMATt
+		prevBand = ent.state.Band
+		windowsSeen = ent.state.WindowsSeen
 	}
 
-	tT := clamp01(t.alpha*tPrev + (1.0-t.alpha)*sT)
-	band := BandFromTrust(tT)
+	alpha := t.alphaUp
+	if sT < tPrev {
+		alpha = t.alphaDown
+	}
+	tT := clamp01(alpha*tPrev + (1.0-alpha)*sT)
 	safetyFuse := isSevereLeakyBucketOverflow(in, &t.scratchScore.HeuristicEval, t.severeOverflowCount)
+	if safetyFuse && tT > 0.40 {
+		tT = 0.40
+	}
+	band := BandFromTrust(tT)
 	barredMask := deriveBarredMask(band, t.scratchScore.HeuristicEval.SuggestedBarred, safetyFuse)
 	tier2 := band == CutAndEscalate
 
-	t.states[vmID] = TrustState{
+	newState := TrustState{
 		VMID:              vmID,
 		TrustPriorT0:      t0,
 		TrustEMATt:        tT,
@@ -266,6 +423,25 @@ func (t *TrustTracker) UpdateFromInput(
 		WindowsSeen:       windowsSeen + 1,
 		SafetyFuseTripped: safetyFuse,
 		LastUpdatedNS:     nowNS,
+	}
+
+	if exists {
+		ent.state = newState
+		t.moveToFront(ent)
+	} else {
+		if len(t.states) >= t.maxVMs && t.tail != nil {
+			victim := t.tail
+			t.unlink(victim)
+			delete(t.states, victim.state.VMID)
+			// Reuse evicted node to avoid allocation on steady churn.
+			victim.state = newState
+			t.pushFront(victim)
+			t.states[vmID] = victim
+		} else {
+			node := &trustEntry{state: newState}
+			t.pushFront(node)
+			t.states[vmID] = node
+		}
 	}
 
 	out.VMID = vmID

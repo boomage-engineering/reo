@@ -41,12 +41,13 @@ type PolicyAction struct {
 	MaxTCPUDPConns    uint32
 	BucketThreshold   uint32
 	BucketDecayPerSec uint32
-	ThrottleBPSLimit  uint64
+	ThrottleBPSLimit  uint64 // bytes/sec limit enforced by BPF in Bands 1 & 2
+	DNSProxyIP        uint32 // network byte order (__be32)
 	BarredMask        uint16
 	UpdatedAtNS       int64
 }
 
-// ToABI converts PolicyAction into the 24-byte C `struct vm_policy` layout (`bpf/reo_common.h`).
+// ToABI converts PolicyAction into the 32-byte C `struct vm_policy` layout (`bpf/reo_common.h`).
 func (p PolicyAction) ToABI() VMPolicyABI {
 	return VMPolicyABI{
 		Band:              uint32(p.Band),
@@ -54,10 +55,12 @@ func (p PolicyAction) ToABI() VMPolicyABI {
 		BucketThreshold:   p.BucketThreshold,
 		BucketDecayPerSec: p.BucketDecayPerSec,
 		ThrottleBPSLimit:  p.ThrottleBPSLimit,
+		DNSProxyIP:        p.DNSProxyIP,
 	}
 }
 
 // BuildPolicyAction translates a TrustUpdate into concrete Tier 0 policy parameters.
+// Note: ThrottleBPSLimit is in bits/sec matching `bpf/reo_sketch_math.h` (`egress_bytes_ewma >> 5`).
 func BuildPolicyAction(upd *TrustUpdate, nowNS int64) PolicyAction {
 	var maxConns uint32
 	var throttleBPS uint64
@@ -67,16 +70,16 @@ func BuildPolicyAction(upd *TrustUpdate, nowNS int64) PolicyAction {
 		throttleBPS = 0
 	case ThrottleWebOnly:
 		maxConns = 128
-		throttleBPS = 2_000_000
+		throttleBPS = 2_000_000 // 2 Mbps
 	case CuratedAllowlist:
 		maxConns = 64
-		throttleBPS = 1_000_000
+		throttleBPS = 1_000_000 // 1 Mbps
 	default: // CutAndEscalate
 		maxConns = 0
 		throttleBPS = 0
 	}
 
-	bucketThreshold := uint32(256)
+	bucketThreshold := uint32(DefaultBucketThreshold)
 	bucketDecay := uint32(64)
 	if upd.SafetyFuseTripped {
 		// Tighten per-(VM, DstIP) leaky bucket when safety fuse has tripped.
@@ -128,7 +131,8 @@ type Tier2Sink interface {
 // DaemonConfig configures the Tier 1 polling daemon.
 type DaemonConfig struct {
 	PollInterval    time.Duration
-	PolicyApplyAll  bool // When true, writes policy every poll; when false, writes on band/fuse change or first seen.
+	PolicyApplyAll  bool   // When true, writes policy every poll; when false, writes on band/fuse change or first seen.
+	DNSProxyIP      uint32 // Sandbox DNS proxy IPv4 in network byte order (__be32)
 	NowFunc         func() time.Time
 }
 
@@ -275,10 +279,15 @@ func (d *Daemon) RunOnce(ctx context.Context) (PollSummary, error) {
 
 		prevFuse := d.lastFuse[sample.VMID]
 		fuseChanged := d.scratchUpdate.SafetyFuseTripped != prevFuse
-		d.lastFuse[sample.VMID] = d.scratchUpdate.SafetyFuseTripped
+		if d.scratchUpdate.SafetyFuseTripped {
+			d.lastFuse[sample.VMID] = true
+		} else if prevFuse {
+			delete(d.lastFuse, sample.VMID)
+		}
 
 		if d.cfg.PolicyApplyAll || d.scratchUpdate.BandChanged || fuseChanged {
 			action := BuildPolicyAction(&d.scratchUpdate, nowNS)
+			action.DNSProxyIP = d.cfg.DNSProxyIP
 			if err := d.writer.ApplyPolicy(ctx, action); err != nil {
 				summary.Errors++
 				errs = append(errs, fmt.Errorf("vm %s apply policy: %w", sample.VMID, err))

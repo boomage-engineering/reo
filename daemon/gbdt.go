@@ -4,9 +4,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
+	"strconv"
 	"strings"
+)
+
+const (
+	// MaxModelJSONBytes caps LightGBM dump_model() JSON size (16 MiB) against OOM.
+	MaxModelJSONBytes = 16 * 1024 * 1024
+	// MaxTreeDepth caps tree recursion depth during compilation against malformed JSON DoS.
+	MaxTreeDepth = 32
 )
 
 // NumHeuristics is the number of canonical Tier 1 baseline and intent heuristic rules.
@@ -124,6 +133,7 @@ type GBDTModel struct {
 	treeRoots     []int32
 	numFeatures   int
 	averageOutput bool
+	sigmoidScale  float64
 }
 
 type lgbDumpJSON struct {
@@ -149,11 +159,20 @@ type lgbTreeNode struct {
 	LeafValue    *float64     `json:"leaf_value"`
 }
 
-// LoadGBDTFromFile loads and compiles a LightGBM `dump_model()` JSON file.
+// LoadGBDTFromFile loads and compiles a LightGBM `dump_model()` JSON file (capped at MaxModelJSONBytes).
 func LoadGBDTFromFile(path string) (*GBDTModel, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: open gbdt model: %w", err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, MaxModelJSONBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("daemon: read gbdt model: %w", err)
+	}
+	if len(data) > MaxModelJSONBytes {
+		return nil, fmt.Errorf("daemon: gbdt model exceeds %d byte limit", MaxModelJSONBytes)
 	}
 	return LoadGBDTFromJSON(data)
 }
@@ -161,14 +180,28 @@ func LoadGBDTFromFile(path string) (*GBDTModel, error) {
 // LoadGBDTFromJSON parses a LightGBM `dump_model()` JSON payload and compiles all trees
 // into a flat contiguous node array for zero-allocation microsecond inference.
 func LoadGBDTFromJSON(data []byte) (*GBDTModel, error) {
+	if len(data) > MaxModelJSONBytes {
+		return nil, fmt.Errorf("daemon: gbdt json exceeds %d byte limit", MaxModelJSONBytes)
+	}
 	var dump lgbDumpJSON
 	if err := json.Unmarshal(data, &dump); err != nil {
 		return nil, fmt.Errorf("daemon: parse gbdt json: %w", err)
 	}
+	sigmoidScale := 1.0
 	if dump.Objective != "" {
 		fields := strings.Fields(dump.Objective)
 		if len(fields) == 0 || fields[0] != "binary" {
 			return nil, fmt.Errorf("daemon: unsupported LightGBM objective %q (expected binary)", dump.Objective)
+		}
+		for _, tok := range fields[1:] {
+			if strings.HasPrefix(tok, "sigmoid:") {
+				sStr := strings.TrimPrefix(tok, "sigmoid:")
+				parsed, err := strconv.ParseFloat(sStr, 64)
+				if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed <= 0 {
+					return nil, fmt.Errorf("daemon: invalid LightGBM sigmoid scale %q", tok)
+				}
+				sigmoidScale = parsed
+			}
 		}
 	}
 	if len(dump.TreeInfo) == 0 {
@@ -180,13 +213,14 @@ func LoadGBDTFromJSON(data []byte) (*GBDTModel, error) {
 		treeRoots:     make([]int32, 0, len(dump.TreeInfo)),
 		numFeatures:   Tier1NumFeatures,
 		averageOutput: dump.AverageOutput,
+		sigmoidScale:  sigmoidScale,
 	}
 
 	for i, ti := range dump.TreeInfo {
 		if ti.TreeStructure == nil {
 			return nil, fmt.Errorf("daemon: tree %d has nil tree_structure", i)
 		}
-		rootIdx, err := m.compileNode(ti.TreeStructure)
+		rootIdx, err := m.compileNode(ti.TreeStructure, 0)
 		if err != nil {
 			return nil, fmt.Errorf("daemon: compile tree %d: %w", i, err)
 		}
@@ -195,13 +229,16 @@ func LoadGBDTFromJSON(data []byte) (*GBDTModel, error) {
 	return m, nil
 }
 
-func (m *GBDTModel) compileNode(n *lgbTreeNode) (int32, error) {
+func (m *GBDTModel) compileNode(n *lgbTreeNode, depth int) (int32, error) {
+	if depth > MaxTreeDepth {
+		return -1, fmt.Errorf("tree depth %d exceeds max %d", depth, MaxTreeDepth)
+	}
 	if n.LeafValue != nil {
 		idx := int32(len(m.nodes))
 		m.nodes = append(m.nodes, flatNode{
-			leafValue: *n.LeafValue,
-			splitFeat: -1,
-			leftChild: -1,
+			leafValue:  *n.LeafValue,
+			splitFeat:  -1,
+			leftChild:  -1,
 			rightChild: -1,
 		})
 		return idx, nil
@@ -249,11 +286,11 @@ func (m *GBDTModel) compileNode(n *lgbTreeNode) (int32, error) {
 	idx := int32(len(m.nodes))
 	m.nodes = append(m.nodes, flatNode{})
 
-	leftIdx, err := m.compileNode(n.LeftChild)
+	leftIdx, err := m.compileNode(n.LeftChild, depth+1)
 	if err != nil {
 		return -1, err
 	}
-	rightIdx, err := m.compileNode(n.RightChild)
+	rightIdx, err := m.compileNode(n.RightChild, depth+1)
 	if err != nil {
 		return -1, err
 	}
@@ -336,7 +373,7 @@ func (m *GBDTModel) PredictRaw(features *[Tier1NumFeatures]float64) float64 {
 
 // PredictProb evaluates the binary sigmoid probability P(abuse) in [0, 1] with zero allocations.
 func (m *GBDTModel) PredictProb(features *[Tier1NumFeatures]float64) float64 {
-	return Sigmoid(m.PredictRaw(features))
+	return Sigmoid(m.sigmoidScale * m.PredictRaw(features))
 }
 
 // PredictProbSlice evaluates the model on a 22-element slice with bounds validation.
@@ -388,7 +425,7 @@ func NewDefaultHeuristicBank() HeuristicBank {
 			{
 				Index:        RuleLeakyBucket,
 				RuleID:       "H_DST_IP_LEAKY_BUCKET",
-				Threshold:    1000.0,
+				Threshold:    1.0,
 				Severity:     0.95,
 				ScaleFloor:   1.0,
 				BarredFlag:   BarredDstIPFlood,

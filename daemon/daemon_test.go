@@ -30,19 +30,21 @@ func TestVMSketchABILayout(t *testing.T) {
 		{"IngressPktsEWMA", unsafe.Offsetof(VMSketch{}.IngressPktsEWMA), 24},
 		{"SmallEgressPktsEWMA", unsafe.Offsetof(VMSketch{}.SmallEgressPktsEWMA), 32},
 		{"LastPktNS", unsafe.Offsetof(VMSketch{}.LastPktNS), 40},
-		{"IATMeanUSEWMA", unsafe.Offsetof(VMSketch{}.IATMeanUSEWMA), 48},
-		{"IATVarUSEWMA", unsafe.Offsetof(VMSketch{}.IATVarUSEWMA), 56},
-		{"SynCnt", unsafe.Offsetof(VMSketch{}.SynCnt), 64},
-		{"SynAckCnt", unsafe.Offsetof(VMSketch{}.SynAckCnt), 68},
-		{"RstCnt", unsafe.Offsetof(VMSketch{}.RstCnt), 72},
-		{"ICMPUnreachCnt", unsafe.Offsetof(VMSketch{}.ICMPUnreachCnt), 76},
-		{"RawIPConns", unsafe.Offsetof(VMSketch{}.RawIPConns), 80},
-		{"DNSPrecededConns", unsafe.Offsetof(VMSketch{}.DNSPrecededConns), 84},
-		{"LeakyBucketOverflows", unsafe.Offsetof(VMSketch{}.LeakyBucketOverflows), 88},
-		{"MaxBucketLevel", unsafe.Offsetof(VMSketch{}.MaxBucketLevel), 92},
-		{"ActiveTCPUDPConns", unsafe.Offsetof(VMSketch{}.ActiveTCPUDPConns), 96},
-		{"DroppedPkts", unsafe.Offsetof(VMSketch{}.DroppedPkts), 100},
-		{"HLLDstIPPort", unsafe.Offsetof(VMSketch{}.HLLDstIPPort), 104},
+		{"LastDecayNS", unsafe.Offsetof(VMSketch{}.LastDecayNS), 48},
+		{"IATMeanUSEWMA", unsafe.Offsetof(VMSketch{}.IATMeanUSEWMA), 56},
+		{"IATVarUSEWMA", unsafe.Offsetof(VMSketch{}.IATVarUSEWMA), 64},
+		{"LastDropEventNS", unsafe.Offsetof(VMSketch{}.LastDropEventNS), 72},
+		{"SynCnt", unsafe.Offsetof(VMSketch{}.SynCnt), 80},
+		{"SynAckCnt", unsafe.Offsetof(VMSketch{}.SynAckCnt), 84},
+		{"RstCnt", unsafe.Offsetof(VMSketch{}.RstCnt), 88},
+		{"ICMPUnreachCnt", unsafe.Offsetof(VMSketch{}.ICMPUnreachCnt), 92},
+		{"RawIPConns", unsafe.Offsetof(VMSketch{}.RawIPConns), 96},
+		{"DNSPrecededConns", unsafe.Offsetof(VMSketch{}.DNSPrecededConns), 100},
+		{"LeakyBucketOverflows", unsafe.Offsetof(VMSketch{}.LeakyBucketOverflows), 104},
+		{"MaxBucketLevel", unsafe.Offsetof(VMSketch{}.MaxBucketLevel), 108},
+		{"ActiveTCPUDPConns", unsafe.Offsetof(VMSketch{}.ActiveTCPUDPConns), 112},
+		{"DroppedPkts", unsafe.Offsetof(VMSketch{}.DroppedPkts), 116},
+		{"HLLDstIPPort", unsafe.Offsetof(VMSketch{}.HLLDstIPPort), 120},
 	}
 	for _, tc := range offsets {
 		if tc.got != tc.want {
@@ -62,8 +64,10 @@ func TestVMSketchABILayout(t *testing.T) {
 		IngressPktsEWMA:      320 << EWMAFPShift,
 		SmallEgressPktsEWMA:  35 << EWMAFPShift,
 		LastPktNS:            1_700_000_000_000_000_000,
+		LastDecayNS:          1_699_999_999_000_000_000,
 		IATMeanUSEWMA:        45_000,
 		IATVarUSEWMA:         4_250_000_000,
+		LastDropEventNS:      1_699_999_990_000_000_000,
 		SynCnt:               25,
 		SynAckCnt:            24,
 		RstCnt:               1,
@@ -100,7 +104,8 @@ func TestVMSketchABILayout(t *testing.T) {
 		MaxTCPUDPConns:    128,
 		BucketThreshold:   256,
 		BucketDecayPerSec: 64,
-		ThrottleBPSLimit:  2_000_000,
+		ThrottleBPSLimit:  250_000,
+		DNSProxyIP:        0x0100000A, // 10.0.0.1 in network byte order
 	}
 	var pbuf [VMPolicyABISize]byte
 	if err := pol.Encode(pbuf[:]); err != nil {
@@ -112,6 +117,22 @@ func TestVMSketchABILayout(t *testing.T) {
 	}
 	if polDec != pol {
 		t.Fatalf("VMPolicyABI round-trip mismatch: got=%+v want=%+v", polDec, pol)
+	}
+
+	// Per-CPU merge check (BPF_MAP_TYPE_LRU_PERCPU_HASH)
+	var cpu0, cpu1 VMSketch
+	cpu0.EgressBytesEWMA = 100 << EWMAFPShift
+	cpu1.EgressBytesEWMA = 200 << EWMAFPShift
+	cpu0.MaxBucketLevel = 50
+	cpu1.MaxBucketLevel = 120
+	HLLUpdate(&cpu0.HLLDstIPPort, 0x0A000001, 443)
+	HLLUpdate(&cpu1.HLLDstIPPort, 0x0A000002, 80)
+	merged := MergePerCPUSketches([]VMSketch{cpu0, cpu1})
+	if merged.EgressBytesEWMA != (300<<EWMAFPShift) || merged.MaxBucketLevel != 120 {
+		t.Fatalf("MergePerCPUSketches mismatch: %+v", merged)
+	}
+	if est := HLLEstimate(&merged.HLLDstIPPort); est < 2 || est > 4 {
+		t.Fatalf("merged HLL estimate = %d, want [2, 4]", est)
 	}
 }
 
@@ -249,6 +270,9 @@ func TestFeatureProjectionOrder(t *testing.T) {
 	if math.Abs(feat[7]-1.0) > 1e-9 {
 		t.Errorf("feat[7] syn_ack_ratio = %v, want 1.0", feat[7])
 	}
+	if math.Abs(feat[10]-(40.0/256.0)) > 1e-9 {
+		t.Errorf("feat[10] normalized max_dst_ip_bucket_level = %v, want %v", feat[10], 40.0/256.0)
+	}
 	if math.Abs(feat[13]-1.0) > 1e-9 {
 		t.Errorf("feat[13] tls_hdbscan_cluster_state = %v, want 1.0", feat[13])
 	}
@@ -264,9 +288,9 @@ func TestFeatureProjectionOrder(t *testing.T) {
 	if math.Abs(feat[19]-0.40) > 1e-9 {
 		t.Errorf("feat[19] cgroup_cpu_util_mean = %v, want 0.40", feat[19])
 	}
-	// egressKbps = (20000 * 8) / (10 * 1000) = 16 kbps -> cpuToEgress = (0.40 * 100) / 16 = 2.5
-	if math.Abs(feat[20]-2.5) > 1e-9 {
-		t.Errorf("feat[20] cpu_to_egress_kbps_ratio = %v, want 2.5", feat[20])
+	// EgressBytesEWMA >> 8 = 20000 B/s -> egressKbps = (20000 * 8) / 1000 = 160 kbps -> cpuToEgress = (0.40 * 100) / 160 = 0.25
+	if math.Abs(feat[20]-0.25) > 1e-9 {
+		t.Errorf("feat[20] cpu_to_egress_kbps_ratio = %v, want 0.25", feat[20])
 	}
 	if math.Abs(feat[21]-0.70) > 1e-9 {
 		t.Errorf("feat[21] interactive_io_ratio = %v, want 0.70", feat[21])
@@ -719,6 +743,106 @@ func TestZeroAllocHotPath(t *testing.T) {
 	}
 }
 
+func TestTrustTrackerBoundedLRUAndHardening(t *testing.T) {
+	// 1. Bounded LRU eviction prevents OOM under ephemeral VM churn
+	tracker, err := NewTrustTrackerWithMaxVMs(nil, 0.70, 3, 3)
+	if err != nil {
+		t.Fatalf("NewTrustTrackerWithMaxVMs: %v", err)
+	}
+	sk, host, asn := makeBenignDevSketch()
+	var upd TrustUpdate
+	for i := 0; i < 20; i++ {
+		vm := fmt.Sprintf("vm_churn_%02d", i)
+		tracker.UpdateFromSketch(vm, int64(i)*1000, &sk, &host, &asn, nil, &upd)
+	}
+	if tracker.Len() != 3 {
+		t.Fatalf("tracker.Len() = %d, want 3", tracker.Len())
+	}
+	if _, ok := tracker.GetState("vm_churn_00"); ok {
+		t.Fatalf("expected vm_churn_00 to be LRU-evicted")
+	}
+	for _, kept := range []string{"vm_churn_17", "vm_churn_18", "vm_churn_19"} {
+		if _, ok := tracker.GetState(kept); !ok {
+			t.Fatalf("expected %s to remain in LRU cache", kept)
+		}
+	}
+	if evicted := tracker.EvictStale(1500, 19000); evicted != 1 {
+		t.Fatalf("EvictStale = %d, want 1 (vm_churn_17 @ 17000)", evicted)
+	}
+
+	// 2. NaN inputs must never poison EMA trust state
+	var nanIn HeuristicInput
+	nanIn.Features[0] = math.NaN()
+	nanIn.Features[19] = math.NaN()
+	tracker.UpdateFromInput("vm_nan", 1000, &nanIn, nil, &upd)
+	if math.IsNaN(upd.TrustEMATt) || math.IsInf(upd.TrustEMATt, 0) {
+		t.Fatalf("NaN poisoned TrustEMATt: %v", upd.TrustEMATt)
+	}
+
+	// 3. sigmoid:2 scale check
+	const sig2JSON = `{"objective":"binary sigmoid:2","tree_info":[{"tree_index":0,"tree_structure":{"leaf_value":0.5}}]}`
+	sigModel, err := LoadGBDTFromJSON([]byte(sig2JSON))
+	if err != nil {
+		t.Fatalf("LoadGBDTFromJSON sigmoid:2: %v", err)
+	}
+	var zeros [Tier1NumFeatures]float64
+	if got, want := sigModel.PredictProb(&zeros), Sigmoid(1.0); math.Abs(got-want) > 1e-12 {
+		t.Fatalf("sigmoid:2 prob = %v, want %v", got, want)
+	}
+
+	// 4. MaxTreeDepth guard rejects excessively deep JSON
+	deepNode := `{"leaf_value":0.1}`
+	for d := 0; d < MaxTreeDepth+2; d++ {
+		deepNode = fmt.Sprintf(`{"split_feature":0,"threshold":0.5,"left_child":%s,"right_child":{"leaf_value":0.0}}`, deepNode)
+	}
+	deepJSON := fmt.Sprintf(`{"objective":"binary sigmoid:1","tree_info":[{"tree_index":0,"tree_structure":%s}]}`, deepNode)
+	if _, err := LoadGBDTFromJSON([]byte(deepJSON)); err == nil {
+		t.Fatalf("expected error for tree depth > %d", MaxTreeDepth)
+	}
+}
+
+func TestAsymmetricEMABurstInterleavingAndSafetyFuseClamp(t *testing.T) {
+	model, err := LoadGBDTFromJSON([]byte(buildSynthetic50TreeJSON()))
+	if err != nil {
+		t.Fatalf("load model: %v", err)
+	}
+	tracker, err := NewTrustTracker(NewTier1Scorer(model), 0.70, 3)
+	if err != nil {
+		t.Fatalf("NewTrustTracker: %v", err)
+	}
+	if tracker.AlphaDown() != 0.50 || tracker.AlphaUp() != 0.90 {
+		t.Fatalf("expected asymmetric alphaDown=0.50 alphaUp=0.90, got %v/%v", tracker.AlphaDown(), tracker.AlphaUp())
+	}
+
+	proTenant := &TenantContext{PlanTier: "pro", AccountAgeBucket: "gt_30d", PriorCleanWindowsBucket: "gt_100"}
+	bSk, bHost, bASN := makeBenignDevSketch()
+	mSk, mHost, mASN := makeCryptojackerSketch()
+	dSk, dHost, dASN := makeDDoSFloodSketch()
+
+	// 1. Severe safety fuse immediately clamps T_t <= 0.40 on first burst from T_0 = 0.85
+	var upd TrustUpdate
+	tracker.UpdateFromSketch("vm_fuse_clamp", 1000, &dSk, &dHost, &dASN, proTenant, &upd)
+	if !upd.SafetyFuseTripped || upd.TrustEMATt > 0.40 || upd.Band < CuratedAllowlist {
+		t.Fatalf("expected immediate clamp T_t <= 0.40 (CuratedAllowlist+) on safety fuse, got T_t=%.4f band=%s fuse=%v",
+			upd.TrustEMATt, upd.Band, upd.SafetyFuseTripped)
+	}
+
+	// 2. 1-abuse + 2-idle interleaving (without leaky bucket overflow) CANNOT keep returning to FullEgress
+	for cycle := 0; cycle < 4; cycle++ {
+		baseTS := int64(cycle*3) * 10_000_000_000
+		tracker.UpdateFromSketch("vm_interleave", baseTS, &mSk, &mHost, &mASN, proTenant, &upd)
+		if upd.Band == FullEgress {
+			t.Fatalf("cycle %d abuse window stayed in FullEgress (T_t=%.4f)", cycle, upd.TrustEMATt)
+		}
+		for idle := 1; idle <= 2; idle++ {
+			tracker.UpdateFromSketch("vm_interleave", baseTS+int64(idle)*10_000_000_000, &bSk, &bHost, &bASN, proTenant, &upd)
+			if upd.Band == FullEgress {
+				t.Fatalf("cycle %d idle %d recovered back to FullEgress (T_t=%.4f)", cycle, idle, upd.TrustEMATt)
+			}
+		}
+	}
+}
+
 // buildSynthetic50TreeJSON creates a realistic 50-tree depth-5 LightGBM dump_model() JSON
 // (31 nodes / 16 leaves per tree) for parity, integration, and sub-10us benchmarking.
 func buildSynthetic50TreeJSON() string {
@@ -740,7 +864,7 @@ func buildSynthetic50TreeJSON() string {
 			"default_left":  true,
 			"left_child": node{
 				"split_feature": 10,
-				"threshold":     500.0,
+				"threshold":     0.75,
 				"decision_type": "<=",
 				"default_left":  true,
 				"left_child": node{

@@ -9,7 +9,7 @@ import (
 
 const (
 	// VMSketchSize is the exact ABI byte size of C `struct vm_sketch` in bpf/reo_common.h.
-	VMSketchSize = 136
+	VMSketchSize = 152
 
 	// HLLRegBytes is the number of packed bytes for 64 x 4-bit HLL registers.
 	HLLRegBytes = 32
@@ -20,8 +20,11 @@ const (
 	// EWMAFPShift is the Q8 fixed-point shift (divide by 256) used by Tier 0 EWMA counters.
 	EWMAFPShift = 8
 
+	// DefaultBucketThreshold matches REO_DEFAULT_BUCKET_THRESHOLD in bpf/reo_common.h.
+	DefaultBucketThreshold = 256
+
 	// VMPolicyABISize is the exact ABI byte size of C `struct vm_policy` in bpf/reo_common.h.
-	VMPolicyABISize = 24
+	VMPolicyABISize = 32
 
 	// ReoDropEventSize is the exact ABI byte size of C `struct reo_drop_event` in bpf/reo_common.h.
 	ReoDropEventSize = 24
@@ -34,8 +37,8 @@ const (
 )
 
 var (
-	errShortVMSketchBuffer = errors.New("daemon: vm_sketch buffer shorter than 136 bytes")
-	errShortVMPolicyBuffer = errors.New("daemon: vm_policy buffer shorter than 24 bytes")
+	errShortVMSketchBuffer = errors.New("daemon: vm_sketch buffer shorter than 152 bytes")
+	errShortVMPolicyBuffer = errors.New("daemon: vm_policy buffer shorter than 32 bytes")
 )
 
 // Tier1FeatureNames defines the exact 22-element feature vector order matching
@@ -75,7 +78,7 @@ const (
 	TLSClusterKnownMalicious TLSClusterState = 3
 )
 
-// VMSketch matches C `struct vm_sketch` in bpf/reo_common.h byte-for-byte (136 bytes, zero implicit padding).
+// VMSketch matches C `struct vm_sketch` in bpf/reo_common.h byte-for-byte (152 bytes, zero implicit padding).
 type VMSketch struct {
 	EgressBytesEWMA      uint64
 	IngressBytesEWMA     uint64
@@ -83,8 +86,10 @@ type VMSketch struct {
 	IngressPktsEWMA      uint64
 	SmallEgressPktsEWMA  uint64
 	LastPktNS            uint64
+	LastDecayNS          uint64
 	IATMeanUSEWMA        uint64
 	IATVarUSEWMA         uint64
+	LastDropEventNS      uint64
 	SynCnt               uint32
 	SynAckCnt            uint32
 	RstCnt               uint32
@@ -98,7 +103,7 @@ type VMSketch struct {
 	HLLDstIPPort         [HLLRegBytes]byte
 }
 
-// DecodeVMSketch decodes a 136-byte little-endian eBPF `struct vm_sketch` value.
+// DecodeVMSketch decodes a 152-byte little-endian eBPF `struct vm_sketch` value.
 func DecodeVMSketch(raw []byte) (VMSketch, error) {
 	var s VMSketch
 	if err := DecodeVMSketchInto(raw, &s); err != nil {
@@ -107,7 +112,7 @@ func DecodeVMSketch(raw []byte) (VMSketch, error) {
 	return s, nil
 }
 
-// DecodeVMSketchInto decodes a 136-byte little-endian eBPF `struct vm_sketch` into dst with zero allocations.
+// DecodeVMSketchInto decodes a 152-byte little-endian eBPF `struct vm_sketch` into dst with zero allocations.
 func DecodeVMSketchInto(raw []byte, dst *VMSketch) error {
 	if len(raw) < VMSketchSize {
 		return fmt.Errorf("%w: got %d", errShortVMSketchBuffer, len(raw))
@@ -120,25 +125,27 @@ func DecodeVMSketchInto(raw []byte, dst *VMSketch) error {
 	dst.IngressPktsEWMA = binary.LittleEndian.Uint64(raw[24:32])
 	dst.SmallEgressPktsEWMA = binary.LittleEndian.Uint64(raw[32:40])
 	dst.LastPktNS = binary.LittleEndian.Uint64(raw[40:48])
-	dst.IATMeanUSEWMA = binary.LittleEndian.Uint64(raw[48:56])
-	dst.IATVarUSEWMA = binary.LittleEndian.Uint64(raw[56:64])
+	dst.LastDecayNS = binary.LittleEndian.Uint64(raw[48:56])
+	dst.IATMeanUSEWMA = binary.LittleEndian.Uint64(raw[56:64])
+	dst.IATVarUSEWMA = binary.LittleEndian.Uint64(raw[64:72])
+	dst.LastDropEventNS = binary.LittleEndian.Uint64(raw[72:80])
 
-	dst.SynCnt = binary.LittleEndian.Uint32(raw[64:68])
-	dst.SynAckCnt = binary.LittleEndian.Uint32(raw[68:72])
-	dst.RstCnt = binary.LittleEndian.Uint32(raw[72:76])
-	dst.ICMPUnreachCnt = binary.LittleEndian.Uint32(raw[76:80])
-	dst.RawIPConns = binary.LittleEndian.Uint32(raw[80:84])
-	dst.DNSPrecededConns = binary.LittleEndian.Uint32(raw[84:88])
-	dst.LeakyBucketOverflows = binary.LittleEndian.Uint32(raw[88:92])
-	dst.MaxBucketLevel = binary.LittleEndian.Uint32(raw[92:96])
-	dst.ActiveTCPUDPConns = binary.LittleEndian.Uint32(raw[96:100])
-	dst.DroppedPkts = binary.LittleEndian.Uint32(raw[100:104])
+	dst.SynCnt = binary.LittleEndian.Uint32(raw[80:84])
+	dst.SynAckCnt = binary.LittleEndian.Uint32(raw[84:88])
+	dst.RstCnt = binary.LittleEndian.Uint32(raw[88:92])
+	dst.ICMPUnreachCnt = binary.LittleEndian.Uint32(raw[92:96])
+	dst.RawIPConns = binary.LittleEndian.Uint32(raw[96:100])
+	dst.DNSPrecededConns = binary.LittleEndian.Uint32(raw[100:104])
+	dst.LeakyBucketOverflows = binary.LittleEndian.Uint32(raw[104:108])
+	dst.MaxBucketLevel = binary.LittleEndian.Uint32(raw[108:112])
+	dst.ActiveTCPUDPConns = binary.LittleEndian.Uint32(raw[112:116])
+	dst.DroppedPkts = binary.LittleEndian.Uint32(raw[116:120])
 
-	copy(dst.HLLDstIPPort[:], raw[104:136])
+	copy(dst.HLLDstIPPort[:], raw[120:152])
 	return nil
 }
 
-// Encode serializes VMSketch into dst (must be at least 136 bytes) in little-endian ABI layout.
+// Encode serializes VMSketch into dst (must be at least 152 bytes) in little-endian ABI layout.
 func (s *VMSketch) Encode(dst []byte) error {
 	if len(dst) < VMSketchSize {
 		return fmt.Errorf("%w: got %d", errShortVMSketchBuffer, len(dst))
@@ -151,34 +158,100 @@ func (s *VMSketch) Encode(dst []byte) error {
 	binary.LittleEndian.PutUint64(dst[24:32], s.IngressPktsEWMA)
 	binary.LittleEndian.PutUint64(dst[32:40], s.SmallEgressPktsEWMA)
 	binary.LittleEndian.PutUint64(dst[40:48], s.LastPktNS)
-	binary.LittleEndian.PutUint64(dst[48:56], s.IATMeanUSEWMA)
-	binary.LittleEndian.PutUint64(dst[56:64], s.IATVarUSEWMA)
+	binary.LittleEndian.PutUint64(dst[48:56], s.LastDecayNS)
+	binary.LittleEndian.PutUint64(dst[56:64], s.IATMeanUSEWMA)
+	binary.LittleEndian.PutUint64(dst[64:72], s.IATVarUSEWMA)
+	binary.LittleEndian.PutUint64(dst[72:80], s.LastDropEventNS)
 
-	binary.LittleEndian.PutUint32(dst[64:68], s.SynCnt)
-	binary.LittleEndian.PutUint32(dst[68:72], s.SynAckCnt)
-	binary.LittleEndian.PutUint32(dst[72:76], s.RstCnt)
-	binary.LittleEndian.PutUint32(dst[76:80], s.ICMPUnreachCnt)
-	binary.LittleEndian.PutUint32(dst[80:84], s.RawIPConns)
-	binary.LittleEndian.PutUint32(dst[84:88], s.DNSPrecededConns)
-	binary.LittleEndian.PutUint32(dst[88:92], s.LeakyBucketOverflows)
-	binary.LittleEndian.PutUint32(dst[92:96], s.MaxBucketLevel)
-	binary.LittleEndian.PutUint32(dst[96:100], s.ActiveTCPUDPConns)
-	binary.LittleEndian.PutUint32(dst[100:104], s.DroppedPkts)
+	binary.LittleEndian.PutUint32(dst[80:84], s.SynCnt)
+	binary.LittleEndian.PutUint32(dst[84:88], s.SynAckCnt)
+	binary.LittleEndian.PutUint32(dst[88:92], s.RstCnt)
+	binary.LittleEndian.PutUint32(dst[92:96], s.ICMPUnreachCnt)
+	binary.LittleEndian.PutUint32(dst[96:100], s.RawIPConns)
+	binary.LittleEndian.PutUint32(dst[100:104], s.DNSPrecededConns)
+	binary.LittleEndian.PutUint32(dst[104:108], s.LeakyBucketOverflows)
+	binary.LittleEndian.PutUint32(dst[108:112], s.MaxBucketLevel)
+	binary.LittleEndian.PutUint32(dst[112:116], s.ActiveTCPUDPConns)
+	binary.LittleEndian.PutUint32(dst[116:120], s.DroppedPkts)
 
-	copy(dst[104:136], s.HLLDstIPPort[:])
+	copy(dst[120:152], s.HLLDstIPPort[:])
 	return nil
 }
 
-// VMPolicyABI matches C `struct vm_policy` in bpf/reo_common.h (24 bytes).
+// MergePerCPUSketches aggregates per-CPU slices from BPF_MAP_TYPE_LRU_PERCPU_HASH into one VMSketch.
+func MergePerCPUSketches(perCPU []VMSketch) VMSketch {
+	var out VMSketch
+	var iatSamples int
+	var iatMeanSum uint64
+	var iatVarMax uint64
+	for i := range perCPU {
+		c := &perCPU[i]
+		out.EgressBytesEWMA += c.EgressBytesEWMA
+		out.IngressBytesEWMA += c.IngressBytesEWMA
+		out.EgressPktsEWMA += c.EgressPktsEWMA
+		out.IngressPktsEWMA += c.IngressPktsEWMA
+		out.SmallEgressPktsEWMA += c.SmallEgressPktsEWMA
+		if c.LastPktNS > out.LastPktNS {
+			out.LastPktNS = c.LastPktNS
+		}
+		if c.LastDecayNS > out.LastDecayNS {
+			out.LastDecayNS = c.LastDecayNS
+		}
+		if c.LastDropEventNS > out.LastDropEventNS {
+			out.LastDropEventNS = c.LastDropEventNS
+		}
+		if c.IATMeanUSEWMA > 0 {
+			iatMeanSum += c.IATMeanUSEWMA
+			iatSamples++
+		}
+		if c.IATVarUSEWMA > iatVarMax {
+			iatVarMax = c.IATVarUSEWMA
+		}
+		out.SynCnt += c.SynCnt
+		out.SynAckCnt += c.SynAckCnt
+		out.RstCnt += c.RstCnt
+		out.ICMPUnreachCnt += c.ICMPUnreachCnt
+		out.RawIPConns += c.RawIPConns
+		out.DNSPrecededConns += c.DNSPrecededConns
+		out.LeakyBucketOverflows += c.LeakyBucketOverflows
+		if c.MaxBucketLevel > out.MaxBucketLevel {
+			out.MaxBucketLevel = c.MaxBucketLevel
+		}
+		out.ActiveTCPUDPConns += c.ActiveTCPUDPConns
+		out.DroppedPkts += c.DroppedPkts
+		for b := 0; b < HLLRegBytes; b++ {
+			loA := out.HLLDstIPPort[b] & 0x0F
+			loB := c.HLLDstIPPort[b] & 0x0F
+			if loB > loA {
+				loA = loB
+			}
+			hiA := (out.HLLDstIPPort[b] >> 4) & 0x0F
+			hiB := (c.HLLDstIPPort[b] >> 4) & 0x0F
+			if hiB > hiA {
+				hiA = hiB
+			}
+			out.HLLDstIPPort[b] = loA | (hiA << 4)
+		}
+	}
+	if iatSamples > 0 {
+		out.IATMeanUSEWMA = iatMeanSum / uint64(iatSamples)
+		out.IATVarUSEWMA = iatVarMax
+	}
+	return out
+}
+
+// VMPolicyABI matches C `struct vm_policy` in bpf/reo_common.h (32 bytes, zero implicit padding).
 type VMPolicyABI struct {
 	Band              uint32
 	MaxTCPUDPConns    uint32
 	BucketThreshold   uint32
 	BucketDecayPerSec uint32
-	ThrottleBPSLimit  uint64
+	ThrottleBPSLimit  uint64 // bits/sec limit enforced by BPF in Bands 1 & 2 (egress_bytes_ewma >> 5)
+	DNSProxyIP        uint32 // network byte order (__be32)
+	Pad               uint32
 }
 
-// Encode serializes VMPolicyABI into dst (must be at least 24 bytes).
+// Encode serializes VMPolicyABI into dst (must be at least 32 bytes).
 func (p VMPolicyABI) Encode(dst []byte) error {
 	if len(dst) < VMPolicyABISize {
 		return fmt.Errorf("%w: got %d", errShortVMPolicyBuffer, len(dst))
@@ -189,10 +262,12 @@ func (p VMPolicyABI) Encode(dst []byte) error {
 	binary.LittleEndian.PutUint32(dst[8:12], p.BucketThreshold)
 	binary.LittleEndian.PutUint32(dst[12:16], p.BucketDecayPerSec)
 	binary.LittleEndian.PutUint64(dst[16:24], p.ThrottleBPSLimit)
+	binary.LittleEndian.PutUint32(dst[24:28], p.DNSProxyIP)
+	binary.LittleEndian.PutUint32(dst[28:32], p.Pad)
 	return nil
 }
 
-// DecodeVMPolicyABI decodes a 24-byte little-endian C `struct vm_policy`.
+// DecodeVMPolicyABI decodes a 32-byte little-endian C `struct vm_policy`.
 func DecodeVMPolicyABI(raw []byte) (VMPolicyABI, error) {
 	if len(raw) < VMPolicyABISize {
 		return VMPolicyABI{}, fmt.Errorf("%w: got %d", errShortVMPolicyBuffer, len(raw))
@@ -204,6 +279,8 @@ func DecodeVMPolicyABI(raw []byte) (VMPolicyABI, error) {
 		BucketThreshold:   binary.LittleEndian.Uint32(raw[8:12]),
 		BucketDecayPerSec: binary.LittleEndian.Uint32(raw[12:16]),
 		ThrottleBPSLimit:  binary.LittleEndian.Uint64(raw[16:24]),
+		DNSProxyIP:        binary.LittleEndian.Uint32(raw[24:28]),
+		Pad:               binary.LittleEndian.Uint32(raw[28:32]),
 	}, nil
 }
 
@@ -221,6 +298,7 @@ var hllLC64Table = [65]uint16{
 }
 
 // ReoHashIPPort implements SplitMix64 over (dst_ip, dst_port) matching `reo_hash_ip_port` in bpf/reo_sketch_math.h.
+// Note: dstIP is an IPv4 address in network byte order (__be32), and dstPort is host byte order (__u16).
 func ReoHashIPPort(dstIP uint32, dstPort uint16) uint64 {
 	x := uint64(dstIP) | (uint64(dstPort) << 32)
 	x += 0x9e3779b97f4a7c15
@@ -311,6 +389,7 @@ type HostCgroupStats struct {
 	InteractiveIORatio      float64
 	ActiveLongLivedConns    uint32
 	WindowDurationMS        uint64
+	BucketThreshold         uint32 // 0 defaults to DefaultBucketThreshold (256) for normalizing MaxBucketLevel
 	DstPortEntropy          float64
 	TLSNonstandardPortRatio float64
 	TLSClusterState         TLSClusterState
@@ -466,8 +545,12 @@ func ProjectFeatures(sketch *VMSketch, host *HostCgroupStats, asn *ASNStats, out
 		activeConns = uniqueIPPortPairs
 	}
 
-	// [10] fanout_scan.max_dst_ip_bucket_level
-	maxBucketLevel := float64(sketch.MaxBucketLevel)
+	// [10] fanout_scan.max_dst_ip_bucket_level (normalized ratio tokens / threshold, clamped to [0, 2.0])
+	bucketThr := uint32(DefaultBucketThreshold)
+	if host != nil && host.BucketThreshold > 0 {
+		bucketThr = host.BucketThreshold
+	}
+	maxBucketLevel := clipRange(float64(sketch.MaxBucketLevel)/float64(bucketThr), 0.0, 2.0)
 
 	// [11] fanout_scan.leaky_bucket_overflows
 	leakyOverflows := float64(sketch.LeakyBucketOverflows)
@@ -523,7 +606,9 @@ func ProjectFeatures(sketch *VMSketch, host *HostCgroupStats, asn *ASNStats, out
 		cpuUtil = clamp01(host.CPUUtilMean)
 		interactiveIO = clamp01(host.InteractiveIORatio)
 	}
-	egressKbps := (egressBytes * 8.0) / (durS * 1000.0)
+	// Note: EgressBytesEWMA >> 8 is already a steady-state ~bytes/sec EWMA rate (3/4 decay per 2^28 ns),
+	// NOT cumulative bytes over durS. Convert bytes/sec directly to kbps.
+	egressKbps := (egressBytes * 8.0) / 1000.0
 	if egressKbps < 0.1 {
 		egressKbps = 0.1
 	}
