@@ -13,9 +13,68 @@
  * - Minimal stack footprint (operates in-place on map value pointers).
  */
 
+#include <linux/if_ether.h>
+#include <linux/in.h>
+#include <linux/ip.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+
 #include "reo_common.h"
 
 #define REO_INLINE static inline __attribute__((always_inline))
+
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define reo_htons(x) ((__u16)__builtin_bswap16((__u16)(x)))
+#define reo_ntohs(x) ((__u16)__builtin_bswap16((__u16)(x)))
+#else
+#define reo_htons(x) ((__u16)(x))
+#define reo_ntohs(x) ((__u16)(x))
+#endif
+
+#ifndef ETH_P_8021AD
+#define ETH_P_8021AD 0x88A8
+#endif
+
+#ifndef ETH_P_ARP
+#define ETH_P_ARP 0x0806
+#endif
+
+#ifndef REO_ICMP_DEST_UNREACH
+#define REO_ICMP_DEST_UNREACH 3U
+#endif
+
+/* Minimal ICMP header avoids <linux/icmp.h> -> <sys/socket.h> glibc stub dependency under -target bpf. */
+struct reo_icmphdr {
+    __u8    type;
+    __u8    code;
+    __sum16 checksum;
+    __u32   un;
+};
+
+struct reo_vlan_hdr {
+    __be16 h_vlan_TCI;
+    __be16 h_vlan_encapsulated_proto;
+};
+
+enum reo_parse_status {
+    REO_PARSE_OK_IP4        = 0,
+    REO_PARSE_ARP           = 1,
+    REO_PARSE_NON_IP4       = 2, /* IPv6, QinQ double-VLAN, unknown ethertype */
+    REO_PARSE_MALFORMED     = 3, /* truncated eth/vlan/ip/l4 or bad ihl */
+    REO_PARSE_FRAGMENT      = 4  /* non-initial IPv4 fragment (frag_off & 0x1FFF != 0) */
+};
+
+struct reo_parsed_pkt {
+    __be32 src_ip;
+    __be32 dst_ip;
+    __u16  src_port;
+    __u16  dst_port;
+    __u8   proto;
+    __u8   tcp_flags;
+    __u8   is_new_syn;
+    __u8   is_icmp_unreach;
+};
 
 /* Maximum IAT clamped to 10s (10,000,000 us) so (diff * diff) never overflows __u64. */
 #define REO_IAT_MAX_US       10000000ULL
@@ -41,7 +100,7 @@ static const __u16 reo_hll_lc64_table[65] = {
 
 /* SplitMix64 hash over (dst_ip, dst_port) -> uniform 64-bit hash. */
 REO_INLINE __u64
-reo_hash_ip_port(__u32 dst_ip, __u16 dst_port)
+reo_hash_ip_port(__be32 dst_ip, __u16 dst_port)
 {
     __u64 x = ((__u64)dst_ip) | (((__u64)dst_port) << 32);
     x += 0x9e3779b97f4a7c15ULL;
@@ -56,7 +115,7 @@ reo_hash_ip_port(__u32 dst_ip, __u16 dst_port)
  * Zero loops, zero libcalls (avoiding __clzdi2).
  */
 REO_INLINE void
-reo_hll_update(__u8 hll[REO_HLL_REG_BYTES], __u32 dst_ip, __u16 dst_port)
+reo_hll_update(__u8 hll[REO_HLL_REG_BYTES], __be32 dst_ip, __u16 dst_port)
 {
     __u64 h = reo_hash_ip_port(dst_ip, dst_port);
     __u32 reg_idx = (__u32)(h & 63ULL);
@@ -164,13 +223,51 @@ reo_iat_update(struct vm_sketch *s, __u64 elapsed_ns)
 }
 
 /*
+ * Advance EWMA decay clock cleanly by tick boundaries using last_decay_ns.
+ * Works accurately even under > 3.7 pps continuous packet streams.
+ */
+REO_INLINE void
+reo_sketch_maybe_decay(struct vm_sketch *s, __u64 now_ns)
+{
+    if (s->last_decay_ns == 0ULL) {
+        s->last_decay_ns = now_ns;
+        return;
+    }
+    if (now_ns <= s->last_decay_ns)
+        return;
+
+    __u64 elapsed_ns = now_ns - s->last_decay_ns;
+    __u64 ticks64 = elapsed_ns >> REO_DECAY_TICK_SHIFT;
+    if (ticks64 == 0ULL)
+        return;
+
+    __u32 ticks = (ticks64 >= (__u64)REO_MAX_DECAY_TICKS)
+                      ? REO_MAX_DECAY_TICKS
+                      : (__u32)ticks64;
+
+    s->egress_bytes_ewma = reo_ewma_decay_val(s->egress_bytes_ewma, ticks);
+    s->ingress_bytes_ewma = reo_ewma_decay_val(s->ingress_bytes_ewma, ticks);
+    s->egress_pkts_ewma = reo_ewma_decay_val(s->egress_pkts_ewma, ticks);
+    s->ingress_pkts_ewma = reo_ewma_decay_val(s->ingress_pkts_ewma, ticks);
+    s->small_egress_pkts_ewma =
+        reo_ewma_decay_val(s->small_egress_pkts_ewma, ticks);
+
+    if (ticks >= REO_MAX_DECAY_TICKS)
+        s->last_decay_ns = now_ns;
+    else
+        s->last_decay_ns += (ticks64 << REO_DECAY_TICK_SHIFT);
+}
+
+/*
  * O(1) per-packet update of struct vm_sketch (in-place on map value).
+ * NOTE: active_tcp_udp_conns increment for new flows happens ONLY after
+ * policy passes (via reo_sketch_confirm_egress_pass) to avoid drop leaks.
  */
 REO_INLINE void
 reo_sketch_record_pkt(struct vm_sketch *s,
                       __u64 now_ns,
                       __u32 pkt_len,
-                      __u32 dst_ip,
+                      __be32 dst_ip,
                       __u16 dst_port,
                       __u8 proto,
                       __u8 tcp_flags,
@@ -178,21 +275,16 @@ reo_sketch_record_pkt(struct vm_sketch *s,
                       __u8 is_dns_preceded,
                       __u8 is_icmp_unreach)
 {
-    if (s->last_pkt_ns != 0ULL && now_ns > s->last_pkt_ns) {
-        __u64 elapsed_ns = now_ns - s->last_pkt_ns;
-        __u32 ticks = (__u32)(elapsed_ns >> REO_DECAY_TICK_SHIFT);
-        if (ticks > 0U) {
-            s->egress_bytes_ewma = reo_ewma_decay_val(s->egress_bytes_ewma, ticks);
-            s->ingress_bytes_ewma = reo_ewma_decay_val(s->ingress_bytes_ewma, ticks);
-            s->egress_pkts_ewma = reo_ewma_decay_val(s->egress_pkts_ewma, ticks);
-            s->ingress_pkts_ewma = reo_ewma_decay_val(s->ingress_pkts_ewma, ticks);
-            s->small_egress_pkts_ewma = reo_ewma_decay_val(s->small_egress_pkts_ewma, ticks);
-        }
-        reo_iat_update(s, elapsed_ns);
-    }
+    if (s->last_pkt_ns != 0ULL && now_ns > s->last_pkt_ns)
+        reo_iat_update(s, now_ns - s->last_pkt_ns);
 
     if (now_ns >= s->last_pkt_ns)
         s->last_pkt_ns = now_ns;
+
+    reo_sketch_maybe_decay(s, now_ns);
+
+    if (is_icmp_unreach)
+        s->icmp_unreach_cnt += 1U;
 
     if (is_egress) {
         s->egress_bytes_ewma += ((__u64)pkt_len) << REO_EWMA_FP_SHIFT;
@@ -203,10 +295,12 @@ reo_sketch_record_pkt(struct vm_sketch *s,
         reo_hll_update(s->hll_dst_ip_port, dst_ip, dst_port);
 
         if (proto == 6U) {
-            /* TCP: SYN=0x02, ACK=0x10, RST=0x04, FIN=0x01 */
-            if ((tcp_flags & 0x12U) == 0x02U) {
+            /*
+             * Ignore spoofed SYN|FIN (0x03) or SYN|RST (0x06) combinations.
+             * Pure SYN: (tcp_flags & 0x17U) == 0x02U (SYN=1, ACK/RST/FIN=0).
+             */
+            if ((tcp_flags & 0x17U) == 0x02U) {
                 s->syn_cnt += 1U;
-                s->active_tcp_udp_conns += 1U;
                 if (dst_port != 53U) {
                     if (is_dns_preceded)
                         s->dns_preceded_conns += 1U;
@@ -216,10 +310,14 @@ reo_sketch_record_pkt(struct vm_sketch *s,
             } else if ((tcp_flags & 0x12U) == 0x12U) {
                 s->syn_ack_cnt += 1U;
             }
-            if (tcp_flags & 0x04U)
+            if ((tcp_flags & 0x06U) == 0x04U) {
                 s->rst_cnt += 1U;
-            if ((tcp_flags & 0x05U) != 0U && s->active_tcp_udp_conns > 0U)
-                s->active_tcp_udp_conns -= 1U;
+                if (s->active_tcp_udp_conns > 0U)
+                    s->active_tcp_udp_conns -= 1U;
+            } else if ((tcp_flags & 0x03U) == 0x01U) {
+                if (s->active_tcp_udp_conns > 0U)
+                    s->active_tcp_udp_conns -= 1U;
+            }
         } else if (proto == 17U) {
             if (dst_port != 53U) {
                 if (is_dns_preceded)
@@ -234,17 +332,30 @@ reo_sketch_record_pkt(struct vm_sketch *s,
         if (proto == 6U) {
             if ((tcp_flags & 0x12U) == 0x12U)
                 s->syn_ack_cnt += 1U;
-            if (tcp_flags & 0x04U)
+            if ((tcp_flags & 0x06U) == 0x04U) {
                 s->rst_cnt += 1U;
+                if (s->active_tcp_udp_conns > 0U)
+                    s->active_tcp_udp_conns -= 1U;
+            } else if ((tcp_flags & 0x03U) == 0x01U) {
+                if (s->active_tcp_udp_conns > 0U)
+                    s->active_tcp_udp_conns -= 1U;
+            }
         }
-        if (is_icmp_unreach)
-            s->icmp_unreach_cnt += 1U;
     }
+}
+
+/* Increment active_tcp_udp_conns only after policy passes a new TCP SYN or new UDP dst. */
+REO_INLINE void
+reo_sketch_confirm_egress_pass(struct vm_sketch *s, __u8 is_new_flow)
+{
+    if (s && is_new_flow)
+        s->active_tcp_udp_conns += 1U;
 }
 
 /*
  * Lazy time-decayed per-(vm_id, dst_ip) leaky bucket update.
- * Preserves sub-token fractional decay time under steady traffic.
+ * Preserves sub-token fractional decay time under steady traffic and saturates
+ * tokens at 2 * threshold to avoid __u32 wrap or runaway post-burst lockouts.
  * Returns 1 on overflow (tokens > threshold), 0 otherwise.
  */
 REO_INLINE __u8
@@ -280,7 +391,8 @@ reo_leaky_bucket_update(struct leaky_bucket_val *b,
                     b->last_ts_ns = now_ns;
                 } else {
                     b->tokens -= (__u32)decayed;
-                    __u64 consumed_ns = (decayed * 1000000000ULL) / (__u64)decay_per_sec;
+                    __u64 consumed_ns =
+                        (decayed * 1000000000ULL) / (__u64)decay_per_sec;
                     b->last_ts_ns += consumed_ns;
                     if (b->last_ts_ns > now_ns)
                         b->last_ts_ns = now_ns;
@@ -289,8 +401,45 @@ reo_leaky_bucket_update(struct leaky_bucket_val *b,
         }
     }
 
-    b->tokens += 1U;
+    __u32 sat_cap = (threshold <= 0x7FFFFFFFU) ? (threshold * 2U) : 0xFFFFFFFFU;
+    if (b->tokens < sat_cap)
+        b->tokens += 1U;
+
     return (b->tokens > threshold) ? 1U : 0U;
+}
+
+REO_INLINE __u8
+reo_is_proxy_dns(const struct vm_policy *pol,
+                 __u8 proto,
+                 __be32 dst_ip,
+                 __u16 dst_port)
+{
+    if ((proto != 17U && proto != 6U) || dst_port != 53U)
+        return 0U;
+    if (!pol || pol->dns_proxy_ip == 0U)
+        return 0U;
+    return (dst_ip == pol->dns_proxy_ip) ? 1U : 0U;
+}
+
+REO_INLINE __u8
+reo_is_allowed_web_proto_port(__u8 proto, __u16 dst_port)
+{
+    if (proto == 6U && (dst_port == 80U || dst_port == 443U))
+        return 1U;
+    if (proto == 17U && dst_port == 443U)
+        return 1U;
+    return 0U;
+}
+
+REO_INLINE __u8
+reo_throttle_exceeded(const struct vm_policy *pol,
+                      const struct vm_sketch *sketch)
+{
+    if (!pol || pol->throttle_bps_limit == 0ULL || !sketch)
+        return 0U;
+    /* egress_bytes_ewma is Q8 bytes/sec -> >> (8 - 3) = >> 5 converts to bits/sec. */
+    __u64 approx_bps = sketch->egress_bytes_ewma >> (REO_EWMA_FP_SHIFT - 3);
+    return (approx_bps > pol->throttle_bps_limit) ? 1U : 0U;
 }
 
 /*
@@ -301,8 +450,9 @@ REO_INLINE enum reo_action
 reo_eval_egress_policy(const struct vm_policy *pol,
                        const struct vm_sketch *sketch,
                        __u8 proto,
+                       __be32 dst_ip,
                        __u16 dst_port,
-                       __u8 is_new_syn,
+                       __u8 is_new_flow,
                        __u8 is_dns_preceded,
                        __u8 is_allowlisted,
                        __u8 is_blocklisted,
@@ -329,8 +479,8 @@ reo_eval_egress_policy(const struct vm_policy *pol,
         return REO_ACT_DROP;
     }
 
-    if (pol && pol->max_tcp_udp_conns > 0U && is_new_syn && sketch &&
-        sketch->active_tcp_udp_conns > pol->max_tcp_udp_conns) {
+    if (pol && pol->max_tcp_udp_conns > 0U && is_new_flow && sketch &&
+        sketch->active_tcp_udp_conns >= pol->max_tcp_udp_conns) {
         if (out_reason)
             *out_reason = REO_DROP_CONN_CAP;
         return REO_ACT_DROP;
@@ -343,32 +493,24 @@ reo_eval_egress_policy(const struct vm_policy *pol,
     }
 
     if (band == (__u32)THROTTLE_WEB_ONLY) {
-        /* Always permit DNS (port 53 TCP/UDP) for legitimate resolution. */
-        if ((proto == 17U || proto == 6U) && dst_port == 53U) {
-            if (out_reason)
-                *out_reason = REO_DROP_NONE;
-            return REO_ACT_PASS;
-        }
-        /* Drop non-80/443 TCP/UDP and non-TCP/UDP protocols. */
-        if ((proto != 6U && proto != 17U) || (dst_port != 80U && dst_port != 443U)) {
-            if (out_reason)
-                *out_reason = REO_DROP_NON_WEB_PORT;
-            return REO_ACT_DROP;
-        }
-        /* Drop direct-to-IP connections (must be preceded by DNS). */
-        if (!is_dns_preceded) {
-            if (out_reason)
-                *out_reason = REO_DROP_RAW_IP_BAND2;
-            return REO_ACT_DROP;
-        }
-        /* Bandwidth throttle check using Q8 steady-state EWMA (~bytes/sec). */
-        if (pol && pol->throttle_bps_limit > 0ULL && sketch) {
-            __u64 approx_bps = sketch->egress_bytes_ewma >> REO_EWMA_FP_SHIFT;
-            if (approx_bps > pol->throttle_bps_limit) {
+        __u8 is_dns = reo_is_proxy_dns(pol, proto, dst_ip, dst_port);
+        if (!is_dns) {
+            if (!reo_is_allowed_web_proto_port(proto, dst_port)) {
                 if (out_reason)
-                    *out_reason = REO_DROP_THROTTLE_BPS;
+                    *out_reason = REO_DROP_NON_WEB_PORT;
                 return REO_ACT_DROP;
             }
+            if (!is_dns_preceded) {
+                if (out_reason)
+                    *out_reason = REO_DROP_RAW_IP_BAND2;
+                return REO_ACT_DROP;
+            }
+        }
+        /* Enforce throttle_bps_limit (bits/sec) on all Band 1 traffic (including DNS). */
+        if (reo_throttle_exceeded(pol, sketch)) {
+            if (out_reason)
+                *out_reason = REO_DROP_THROTTLE_BPS;
+            return REO_ACT_DROP;
         }
         if (out_reason)
             *out_reason = REO_DROP_NONE;
@@ -376,19 +518,119 @@ reo_eval_egress_policy(const struct vm_policy *pol,
     }
 
     if (band == (__u32)CURATED_ALLOWLIST) {
-        if (((proto == 17U || proto == 6U) && dst_port == 53U) || is_allowlisted) {
+        if (!reo_is_proxy_dns(pol, proto, dst_ip, dst_port)) {
+            if (!is_allowlisted) {
+                if (out_reason)
+                    *out_reason = REO_DROP_NOT_ALLOWLISTED;
+                return REO_ACT_DROP;
+            }
+            if (proto != 6U || dst_port != 443U) {
+                if (out_reason)
+                    *out_reason = REO_DROP_NON_WEB_PORT;
+                return REO_ACT_DROP;
+            }
+            if (!is_dns_preceded) {
+                if (out_reason)
+                    *out_reason = REO_DROP_RAW_IP_BAND2;
+                return REO_ACT_DROP;
+            }
+        }
+        if (reo_throttle_exceeded(pol, sketch)) {
             if (out_reason)
-                *out_reason = REO_DROP_NONE;
-            return REO_ACT_PASS;
+                *out_reason = REO_DROP_THROTTLE_BPS;
+            return REO_ACT_DROP;
         }
         if (out_reason)
-            *out_reason = REO_DROP_NOT_ALLOWLISTED;
-        return REO_ACT_DROP;
+            *out_reason = REO_DROP_NONE;
+        return REO_ACT_PASS;
     }
 
     if (out_reason)
         *out_reason = REO_DROP_CUT_AND_ESCALATE;
     return REO_ACT_DROP;
+}
+
+/*
+ * Pure-C L2/L3/L4 packet parser with strict verifier bounds checks.
+ * Handles optional single 802.1Q/802.1AD VLAN tag, identifies ARP, flags QinQ
+ * and non-IPv4 as REO_PARSE_NON_IP4, and prevents L4 mis-parsing on IPv4 fragments.
+ */
+REO_INLINE enum reo_parse_status
+reo_parse_pkt(const void *data, const void *data_end, struct reo_parsed_pkt *out)
+{
+    out->src_ip = 0U;
+    out->dst_ip = 0U;
+    out->src_port = 0U;
+    out->dst_port = 0U;
+    out->proto = 0U;
+    out->tcp_flags = 0U;
+    out->is_new_syn = 0U;
+    out->is_icmp_unreach = 0U;
+
+    const struct ethhdr *eth = (const struct ethhdr *)data;
+    if ((const void *)(eth + 1) > data_end)
+        return REO_PARSE_MALFORMED;
+
+    __u16 h_proto = eth->h_proto;
+    const void *l3 = (const void *)(eth + 1);
+
+    if (h_proto == reo_htons(ETH_P_8021Q) ||
+        h_proto == reo_htons(ETH_P_8021AD)) {
+        const struct reo_vlan_hdr *vh = (const struct reo_vlan_hdr *)l3;
+        if ((const void *)(vh + 1) > data_end)
+            return REO_PARSE_MALFORMED;
+        h_proto = vh->h_vlan_encapsulated_proto;
+        l3 = (const void *)(vh + 1);
+    }
+
+    if (h_proto == reo_htons(ETH_P_ARP))
+        return REO_PARSE_ARP;
+
+    if (h_proto != reo_htons(ETH_P_IP))
+        return REO_PARSE_NON_IP4;
+
+    const struct iphdr *iph = (const struct iphdr *)l3;
+    if ((const void *)(iph + 1) > data_end)
+        return REO_PARSE_MALFORMED;
+
+    __u32 ihl_len = (__u32)iph->ihl * 4U;
+    if (ihl_len < sizeof(*iph) || ihl_len > 60U)
+        return REO_PARSE_MALFORMED;
+
+    const void *l4 = (const void *)((const __u8 *)iph + ihl_len);
+    if (l4 > data_end)
+        return REO_PARSE_MALFORMED;
+
+    out->src_ip = iph->saddr;
+    out->dst_ip = iph->daddr;
+    out->proto = iph->protocol;
+
+    if ((iph->frag_off & reo_htons(0x1FFFU)) != 0U)
+        return REO_PARSE_FRAGMENT;
+
+    if (out->proto == IPPROTO_TCP) {
+        const struct tcphdr *tcph = (const struct tcphdr *)l4;
+        if ((const void *)(tcph + 1) > data_end)
+            return REO_PARSE_MALFORMED;
+        out->src_port = reo_ntohs(tcph->source);
+        out->dst_port = reo_ntohs(tcph->dest);
+        out->tcp_flags = ((const __u8 *)tcph)[13];
+        out->is_new_syn = ((out->tcp_flags & 0x17U) == 0x02U) ? 1U : 0U;
+    } else if (out->proto == IPPROTO_UDP) {
+        const struct udphdr *udph = (const struct udphdr *)l4;
+        if ((const void *)(udph + 1) > data_end)
+            return REO_PARSE_MALFORMED;
+        out->src_port = reo_ntohs(udph->source);
+        out->dst_port = reo_ntohs(udph->dest);
+    } else if (out->proto == IPPROTO_ICMP) {
+        const struct reo_icmphdr *icmph = (const struct reo_icmphdr *)l4;
+        if ((const void *)(icmph + 1) > data_end)
+            return REO_PARSE_MALFORMED;
+        if (icmph->type == REO_ICMP_DEST_UNREACH)
+            out->is_icmp_unreach = 1U;
+    }
+
+    return REO_PARSE_OK_IP4;
 }
 
 #endif /* REO_SKETCH_MATH_H */

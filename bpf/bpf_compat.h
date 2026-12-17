@@ -11,10 +11,6 @@
 #include <linux/bpf.h>
 #include <linux/types.h>
 
-#ifndef __always_inline
-#define __always_inline inline __attribute__((always_inline))
-#endif
-
 #ifndef SEC
 #define SEC(name) __attribute__((section(name), used))
 #endif
@@ -57,6 +53,8 @@
 #define bpf_ntohl(x) ((__u32)(x))
 #endif
 
+struct __sk_buff;
+
 /* BPF helper function bindings using exact kernel BPF_FUNC_* IDs from <linux/bpf.h>. */
 static void *(*const bpf_map_lookup_elem)(void *map, const void *key) =
     (void *)1; /* BPF_FUNC_map_lookup_elem */
@@ -70,6 +68,9 @@ static long (*const bpf_map_delete_elem)(void *map, const void *key) =
 
 static __u64 (*const bpf_ktime_get_ns)(void) =
     (void *)5; /* BPF_FUNC_ktime_get_ns */
+
+static long (*const bpf_skb_pull_data)(struct __sk_buff *skb, __u32 len) =
+    (void *)39; /* BPF_FUNC_skb_pull_data */
 
 static void *(*const bpf_ringbuf_reserve)(void *ringbuf, __u64 size,
                                           __u64 flags) =

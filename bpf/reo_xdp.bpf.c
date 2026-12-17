@@ -13,10 +13,7 @@ int reo_xdp_egress(struct xdp_md *ctx)
     const void *data = (const void *)(long)ctx->data;
     const void *data_end = (const void *)(long)ctx->data_end;
 
-    if (data >= data_end)
-        return XDP_PASS;
-
-    __u32 pkt_len = (__u32)((long)data_end - (long)data);
+    __u32 pkt_len = (data_end > data) ? (__u32)((long)data_end - (long)data) : 0U;
     enum reo_action act = reo_process_egress_pkt(
         data, data_end, ctx->ingress_ifindex, pkt_len);
 
