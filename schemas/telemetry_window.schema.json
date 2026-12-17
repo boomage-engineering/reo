@@ -1,0 +1,234 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mrin-oss.local/reo/schemas/telemetry_window.schema.json",
+  "title": "ReoTelemetryWindow",
+  "description": "Canonical sanitized VM network telemetry window shared across collector, real-time engine, periodic Jev auditor, and training pipeline. Contains ZERO guest-controlled free-form strings.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "envelope",
+    "directional_flow",
+    "fanout_scan",
+    "tls_profile",
+    "dns_reputation",
+    "host_context"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "0.1.0"
+    },
+    "envelope": {
+      "type": "object",
+      "description": "Operational routing metadata. STRICTLY stripped before ML training/inference to prevent identifier leakage (arXiv:2610.20658).",
+      "additionalProperties": false,
+      "required": ["vm_id", "window_start_ms", "window_duration_ms", "capture_mode"],
+      "properties": {
+        "vm_id": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{4,64}$" },
+        "host_id": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{2,64}$" },
+        "window_start_ms": { "type": "integer", "minimum": 0 },
+        "window_duration_ms": { "type": "integer", "minimum": 1000, "maximum": 600000 },
+        "capture_mode": { "type": "string", "enum": ["ebpf_sketch_poll", "xdp_native", "xdp_skb", "tc_egress", "replay_sim"] }
+      }
+    },
+    "directional_flow": {
+      "type": "object",
+      "description": "Crypto-Aegis inspired directional packet-size & IAT features (arXiv:1910.09272).",
+      "additionalProperties": false,
+      "required": [
+        "egress_pkts",
+        "ingress_pkts",
+        "egress_bytes",
+        "ingress_bytes",
+        "egress_pkt_len_median",
+        "egress_pkt_len_p90",
+        "egress_pkt_len_std",
+        "ingress_pkt_len_median",
+        "egress_iat_ms_median",
+        "egress_iat_ms_p10",
+        "egress_iat_ms_p90",
+        "egress_iat_cv",
+        "small_pkt_ratio_egress",
+        "bytes_out_in_ratio",
+        "pkts_out_in_ratio",
+        "periodicity_score"
+      ],
+      "properties": {
+        "egress_pkts": { "type": "integer", "minimum": 0 },
+        "ingress_pkts": { "type": "integer", "minimum": 0 },
+        "egress_bytes": { "type": "integer", "minimum": 0 },
+        "ingress_bytes": { "type": "integer", "minimum": 0 },
+        "egress_pkt_len_median": { "type": "number", "minimum": 0 },
+        "egress_pkt_len_p90": { "type": "number", "minimum": 0 },
+        "egress_pkt_len_std": { "type": "number", "minimum": 0 },
+        "ingress_pkt_len_median": { "type": "number", "minimum": 0 },
+        "egress_iat_ms_median": { "type": "number", "minimum": 0 },
+        "egress_iat_ms_p10": { "type": "number", "minimum": 0 },
+        "egress_iat_ms_p90": { "type": "number", "minimum": 0 },
+        "egress_iat_cv": { "type": "number", "minimum": 0 },
+        "small_pkt_ratio_egress": { "type": "number", "minimum": 0, "maximum": 1 },
+        "bytes_out_in_ratio": { "type": "number", "minimum": 0 },
+        "pkts_out_in_ratio": { "type": "number", "minimum": 0 },
+        "periodicity_score": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "fanout_scan": {
+      "type": "object",
+      "description": "Scanning, flooding, and proxy fan-out signals (arXiv:2608.27511, arXiv:2410.20244).",
+      "additionalProperties": false,
+      "required": [
+        "unique_dst_ips",
+        "unique_dst_subnets_24",
+        "unique_dst_asns",
+        "unique_dst_ports",
+        "unique_dst_ip_port_pairs",
+        "dst_port_entropy",
+        "syn_ack_ratio",
+        "rst_ratio",
+        "icmp_unreachable_ratio",
+        "failed_conn_ratio",
+        "new_flows_per_sec",
+        "active_tcp_udp_conns",
+        "max_dst_ip_bucket_level",
+        "leaky_bucket_overflows"
+      ],
+      "properties": {
+        "unique_dst_ips": { "type": "integer", "minimum": 0 },
+        "unique_dst_subnets_24": { "type": "integer", "minimum": 0 },
+        "unique_dst_asns": { "type": "integer", "minimum": 0 },
+        "unique_dst_ports": { "type": "integer", "minimum": 0 },
+        "unique_dst_ip_port_pairs": { "type": "integer", "minimum": 0 },
+        "dst_port_entropy": { "type": "number", "minimum": 0 },
+        "syn_ack_ratio": { "type": "number", "minimum": 0 },
+        "rst_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "icmp_unreachable_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "failed_conn_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "new_flows_per_sec": { "type": "number", "minimum": 0 },
+        "active_tcp_udp_conns": { "type": "integer", "minimum": 0 },
+        "max_dst_ip_bucket_level": { "type": "number", "minimum": 0 },
+        "leaky_bucket_overflows": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "tls_profile": {
+      "type": "object",
+      "description": "Port-agnostic TLS handshake & encrypted payload summary for HDBSCAN clustering (arXiv:2109.03878).",
+      "additionalProperties": false,
+      "required": [
+        "tls_flow_count",
+        "tls_nonstandard_port_ratio",
+        "tls_cipher_suite_mean",
+        "tls_ext_count_mean",
+        "tls_self_signed_ratio",
+        "tls_app_rec_len_median",
+        "tls_upstream_downstream_rec_ratio",
+        "tls_hdbscan_cluster_state"
+      ],
+      "properties": {
+        "tls_flow_count": { "type": "integer", "minimum": 0 },
+        "tls_nonstandard_port_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "tls_cipher_suite_mean": { "type": "number", "minimum": 0 },
+        "tls_ext_count_mean": { "type": "number", "minimum": 0 },
+        "tls_self_signed_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "tls_app_rec_len_median": { "type": "number", "minimum": 0 },
+        "tls_upstream_downstream_rec_ratio": { "type": "number", "minimum": 0 },
+        "tls_hdbscan_cluster_state": {
+          "type": "string",
+          "enum": ["none", "known_benign", "known_malicious", "novel_outlier"]
+        }
+      }
+    },
+    "dns_reputation": {
+      "type": "object",
+      "description": "Highest-leverage intent signal: DNS-to-IP correlation and Destination ASN reputation buckets (no raw domains or IPs).",
+      "additionalProperties": false,
+      "required": [
+        "dns_query_rate",
+        "dns_nxdomain_ratio",
+        "dns_high_entropy_label_count",
+        "dns_preceded_conn_ratio",
+        "raw_ip_conn_ratio",
+        "trusted_asn_cdn_ratio",
+        "dst_reputation_bad_ratio",
+        "dst_known_mining_pool_hits"
+      ],
+      "properties": {
+        "dns_query_rate": { "type": "number", "minimum": 0 },
+        "dns_nxdomain_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "dns_high_entropy_label_count": { "type": "integer", "minimum": 0 },
+        "dns_preceded_conn_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "raw_ip_conn_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "trusted_asn_cdn_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "dst_reputation_bad_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "dst_known_mining_pool_hits": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "host_context": {
+      "type": "object",
+      "description": "Out-of-band hypervisor/cgroup metrics.",
+      "additionalProperties": false,
+      "required": [
+        "cgroup_cpu_util_mean",
+        "cgroup_mem_ratio",
+        "cpu_to_egress_kbps_ratio",
+        "interactive_io_ratio",
+        "active_long_lived_conns"
+      ],
+      "properties": {
+        "cgroup_cpu_util_mean": { "type": "number", "minimum": 0, "maximum": 1 },
+        "cgroup_mem_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "cpu_to_egress_kbps_ratio": { "type": "number", "minimum": 0 },
+        "interactive_io_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "active_long_lived_conns": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "tenant_context": {
+      "type": "object",
+      "description": "Optional coarse closed-enum tenant metadata used ONLY by the periodic Jev auditor.",
+      "additionalProperties": false,
+      "properties": {
+        "account_age_bucket": {
+          "type": "string",
+          "enum": ["lt_1h", "1h_24h", "1d_7d", "7d_30d", "gt_30d"]
+        },
+        "plan_tier": {
+          "type": "string",
+          "enum": ["anonymous", "free", "pro", "enterprise"]
+        },
+        "prior_clean_windows_bucket": {
+          "type": "string",
+          "enum": ["0", "1_10", "11_100", "gt_100"]
+        }
+      }
+    },
+    "realtime_verdict": {
+      "type": "object",
+      "description": "Populated by Tier 1 engine/ (EMA trust state + 4-band graduated enforcement) before passing snapshots to auditor/ or Tier 2.",
+      "additionalProperties": false,
+      "properties": {
+        "enforcement_band": {
+          "type": "string",
+          "enum": ["full_egress", "throttle_web_only", "curated_allowlist", "cut_and_escalate"]
+        },
+        "trust_prior_t0": { "type": "number", "minimum": 0, "maximum": 1 },
+        "trust_instant_st": { "type": "number", "minimum": 0, "maximum": 1 },
+        "trust_ema_tt": { "type": "number", "minimum": 0, "maximum": 1 },
+        "ema_alpha": { "type": "number", "minimum": 0, "maximum": 1 },
+        "ml_abuse_prob": { "type": "number", "minimum": 0, "maximum": 1 },
+        "tier2_escalated": { "type": "boolean" },
+        "barred_patterns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["dst_ip_flood", "non_80_443_ports", "direct_raw_ip", "non_allowlist_egress", "stratum_cadence", "high_fanout_scan", "udp_amplification", "proxy_relay"]
+          }
+        },
+        "triggered_heuristics": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^H_[A-Z0-9_]{2,40}$" }
+        },
+        "min_heuristic_margin": { "type": "number" }
+      }
+    }
+  }
+}

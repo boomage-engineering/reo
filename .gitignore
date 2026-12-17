@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.o
+.pytest_cache/
+artifacts/
+*.joblib
+*.txt.tmp
