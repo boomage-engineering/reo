@@ -1,0 +1,108 @@
+{
+  "schema_version": "1.0.0",
+  "bank_version": "1.0.0",
+  "gray_zone_margin_upper": 0.35,
+  "severe_overflow_count": 3,
+  "description": "Default thresholds, severities, barred patterns, and research/case-study rationale for Reo's 9 Tier 1 baseline and intent heuristic rules (matching reo/engine/heuristics.py).",
+  "rules": {
+    "H_DST_IP_LEAKY_BUCKET": {
+      "threshold": 1000.0,
+      "severity": 0.95,
+      "barred_pattern": "dst_ip_flood",
+      "scale_floor": 1.0,
+      "severe_margin_cutoff": -0.5,
+      "description": "Single-target DoS leaky bucket overflow or near-cap fill",
+      "papers": ["arXiv:2608.27511", "arXiv:2410.20244"],
+      "case_studies": ["docs/CONTEXT.md (Baseline Defenses)"],
+      "rationale": "Preserves the proven per-(VM, Dst IP) leaky-bucket packet counter directly in Tier 0 eBPF LRU maps to stop volumetric single-target DoS floods and trigger the hard safety fuse on severe overflows."
+    },
+    "H_FREE_CONN_CAP": {
+      "threshold": 256.0,
+      "severity": 0.75,
+      "barred_pattern": "high_fanout_scan",
+      "scale_floor": 1.0,
+      "severe_margin_cutoff": -0.5,
+      "description": "Free-tier active TCP/UDP connection cap",
+      "papers": ["arXiv:2608.27511", "arXiv:2410.20244"],
+      "case_studies": ["docs/CONTEXT.md (Baseline Defenses)", "Railway Free Tier Sunset"],
+      "rationale": "Codifies the proven free-tier hard TCP/UDP connection cap to curb naive mass scanning, connection-exhaustion floods, and open relays while keeping margin visibility for threshold-hugging abuse."
+    },
+    "H_FREE_CPU_CAP_NET_RATIO": {
+      "threshold": 0.65,
+      "severity": 0.80,
+      "barred_pattern": "non_allowlist_egress",
+      "scale_floor": 0.25,
+      "severe_margin_cutoff": -0.5,
+      "description": "Sustained high CPU with low interactive I/O and steady egress",
+      "papers": ["arXiv:1910.09272", "arXiv:2610.20658"],
+      "case_studies": ["Netlify Cryptominer Campaign", "GitHub Actions Fork & PR Abuse"],
+      "rationale": "Fuses host cgroup CPU utilization with interactive session I/O and steady egress packet cadence so signature-mutating CPU miners (VerusCoin/TideCoin/XMRig) cannot disguise compute hijacking inside CI builds."
+    },
+    "H_RAW_IP_LOW_REP_ASN": {
+      "threshold": 0.60,
+      "severity": 0.85,
+      "barred_pattern": "direct_raw_ip",
+      "scale_floor": 0.25,
+      "severe_margin_cutoff": -0.5,
+      "description": "High direct-to-IP ratio combined with low-reputation or non-CDN ASNs",
+      "papers": ["arXiv:2608.27511", "arXiv:2109.03878"],
+      "case_studies": ["Purpleurchin Freejacking Campaign", "docs/CONTEXT.md (DNS-to-IP Correlation)"],
+      "rationale": "Exploits the highest-leverage behavioral split: >90% of legitimate workloads resolve trusted CDNs/registries via DNS, whereas scanners, DDoS, C2, and obfuscated mining proxies connect directly to raw IPs or low-reputation ASNs."
+    },
+    "H_PORT_SCAN": {
+      "threshold": 0.60,
+      "severity": 0.85,
+      "barred_pattern": "high_fanout_scan",
+      "scale_floor": 0.25,
+      "severe_margin_cutoff": -0.5,
+      "description": "High (dst_ip, dst_port) cardinality with RST/ICMP/failed connection bursts",
+      "papers": ["arXiv:2608.27511", "arXiv:2410.20244"],
+      "case_studies": ["docs/CONTEXT.md (Scanning / Recon Intent)"],
+      "rationale": "Catches low-packet-per-IP reconnaissance that stays beneath per-IP leaky buckets by combining HyperLogLog (dst_ip, dst_port) cardinality with TCP RST, ICMP unreachable, and handshake failure rates."
+    },
+    "H_SYN_FLOOD": {
+      "threshold": 0.70,
+      "severity": 0.90,
+      "barred_pattern": "dst_ip_flood",
+      "scale_floor": 0.25,
+      "severe_margin_cutoff": -0.5,
+      "description": "Extreme unanswered SYN/SYN-ACK ratio paired with high new-flow rate",
+      "papers": ["arXiv:2410.20244", "arXiv:2608.27511"],
+      "case_studies": ["docs/CONTEXT.md (DDoS / Flooding Intent)"],
+      "rationale": "Detects distributed or spoofed SYN-flood bursts that spread across targets to evade single-IP leaky buckets by pairing unanswered SYN/SYN-ACK ratios with high new-flow rates."
+    },
+    "H_STRATUM_CADENCE": {
+      "threshold": 0.65,
+      "severity": 0.90,
+      "barred_pattern": "stratum_cadence",
+      "scale_floor": 0.25,
+      "severe_margin_cutoff": -0.5,
+      "description": "Crypto-Aegis periodic small-packet low-IAT-CV cadence or mining pool hits",
+      "papers": ["arXiv:1910.09272", "arXiv:2109.03878"],
+      "case_studies": ["Purpleurchin Freejacking Campaign", "Netlify Cryptominer Campaign"],
+      "rationale": "Applies Crypto-Aegis directional small-packet and low-IAT-variance cadence detection to catch Stratum mining inside TLS tunnels or custom C2 proxies (e.g., Purpleurchin linuxapp) even with zero public pool hits."
+    },
+    "H_PROXY_FANOUT": {
+      "threshold": 0.65,
+      "severity": 0.80,
+      "barred_pattern": "proxy_relay",
+      "scale_floor": 0.25,
+      "severe_margin_cutoff": -0.5,
+      "description": "Symmetric egress/ingress bytes across diverse ASNs with low CPU",
+      "papers": ["arXiv:2009.01122", "arXiv:2610.01079"],
+      "case_studies": ["Railway Free Tier Sunset", "Egress & Phishing Abuse"],
+      "rationale": "Targets residential/SOCKS proxy farms that relay symmetric ingress ~= egress bytes across many unrelated ASNs at low CPU while intentionally staying just under the static TCP connection cap."
+    },
+    "H_DNS_TUNNELING": {
+      "threshold": 0.60,
+      "severity": 0.80,
+      "barred_pattern": "non_allowlist_egress",
+      "scale_floor": 0.25,
+      "severe_margin_cutoff": -0.5,
+      "description": "High-entropy DNS labels or NXDOMAIN bursts at elevated query rates",
+      "papers": ["arXiv:2009.01122", "arXiv:2610.18612"],
+      "case_studies": ["Supply-Chain & Secret Scraping", "Egress & Phishing Abuse"],
+      "rationale": "Detects covert DNS tunneling (iodine/dnscat2) and DGA beaconing using numeric subdomain entropy counts and NXDOMAIN ratios without ever forwarding raw guest domain strings downstream."
+    }
+  }
+}

@@ -1,0 +1,51 @@
+[Unit]
+Description=Reo Tier 1 Trust Scorer and Graduated Enforcement Daemon
+Documentation=https://github.com/mrin-oss/reo
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=reo
+Group=reo
+ExecStart=/usr/local/bin/reo-daemon \
+    --bpf-pin-dir /sys/fs/bpf/reo \
+    --configs-dir /etc/reo/configs \
+    --poll-interval 10s \
+    --nft-table "inet reo"
+Restart=on-failure
+RestartSec=5s
+
+# Least-privilege Linux capabilities for eBPF maps and nftables netlink updates
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+# Filesystem & kernel surface hardening
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ReadOnlyPaths=/etc/reo /sys/fs/cgroup
+ReadWritePaths=/sys/fs/bpf/reo /var/lib/reo /run/reo
+
+# Execution, namespace, and syscall restrictions
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service bpf
+
+# Resource quotas (Tier 1 runs strictly on CPU at ~10 us/VM, zero GPUs)
+MemoryHigh=384M
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,217 @@
+{
+  "schema_version": "1.0.0",
+  "band": "curated_allowlist",
+  "trust_range": {
+    "gt": 0.2,
+    "lte": 0.4
+  },
+  "default_action": "drop",
+  "dns_preceded_required": true,
+  "allowed_ports": [443],
+  "allowed_protocol": "tcp",
+  "description": "Band 3 (0.2 < T <= 0.4) curated egress allowlist. Permits HTTPS (TCP/443) only to DNS-preceded endpoints in verified package registries, code hosts, container registries, and major LLM/cloud APIs.",
+  "categories": {
+    "package_registries": [
+      {
+        "service": "pypi",
+        "domains": [
+          "pypi.org",
+          "files.pythonhosted.org"
+        ],
+        "asns": [54113, 13335],
+        "asn_owners": ["Fastly", "Cloudflare"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "Python package index and wheel/sdist CDN required for legitimate sandbox builds."
+      },
+      {
+        "service": "npm",
+        "domains": [
+          "registry.npmjs.org",
+          "registry.yarnpkg.com"
+        ],
+        "asns": [13335],
+        "asn_owners": ["Cloudflare"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "JavaScript/Node.js package registries used heavily in benign developer sandboxes."
+      },
+      {
+        "service": "cargo",
+        "domains": [
+          "crates.io",
+          "index.crates.io",
+          "static.crates.io"
+        ],
+        "asns": [13335, 16509, 54113],
+        "asn_owners": ["Cloudflare", "Amazon AWS CloudFront", "Fastly"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "Rust crate index and artifact CDN."
+      },
+      {
+        "service": "rubygems",
+        "domains": [
+          "rubygems.org",
+          "api.rubygems.org",
+          "index.rubygems.org"
+        ],
+        "asns": [54113, 13335],
+        "asn_owners": ["Fastly", "Cloudflare"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "RubyGems package registry and Fastly CDN endpoints."
+      },
+      {
+        "service": "debian_ubuntu_apt",
+        "domains": [
+          "deb.debian.org",
+          "security.debian.org",
+          "archive.ubuntu.com",
+          "security.ubuntu.com"
+        ],
+        "asns": [54113, 13335, 41231],
+        "asn_owners": ["Fastly", "Cloudflare", "Canonical"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "HTTPS apt package mirrors for Debian and Ubuntu system dependencies (port 443 only in Band 3)."
+      },
+      {
+        "service": "go_proxy",
+        "domains": [
+          "proxy.golang.org",
+          "sum.golang.org",
+          "storage.googleapis.com"
+        ],
+        "asns": [15169, 396982],
+        "asn_owners": ["Google LLC", "Google Cloud"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "Official Go module proxy and checksum database."
+      }
+    ],
+    "code_hosts": [
+      {
+        "service": "github",
+        "domains": [
+          "github.com",
+          "api.github.com",
+          "codeload.github.com",
+          "raw.githubusercontent.com",
+          "objects.githubusercontent.com"
+        ],
+        "asns": [36459, 8075, 54113],
+        "asn_owners": ["GitHub", "Microsoft Azure", "Fastly"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "GitHub HTTPS git clone, API, and release/archive downloads."
+      },
+      {
+        "service": "gitlab",
+        "domains": [
+          "gitlab.com",
+          "registry.gitlab.com"
+        ],
+        "asns": [13335, 15169, 396982],
+        "asn_owners": ["Cloudflare", "Google LLC", "Google Cloud"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "GitLab HTTPS repository and container registry access."
+      }
+    ],
+    "container_registries": [
+      {
+        "service": "docker_hub",
+        "domains": [
+          "registry-1.docker.io",
+          "auth.docker.io",
+          "index.docker.io",
+          "production.cloudflare.docker.com"
+        ],
+        "asns": [16509, 14618, 13335],
+        "asn_owners": ["Amazon AWS", "Amazon AWS", "Cloudflare"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "Docker Hub OCI registry, token auth, and Cloudflare-backed layer storage."
+      },
+      {
+        "service": "ghcr",
+        "domains": [
+          "ghcr.io",
+          "pkg-containers.githubusercontent.com"
+        ],
+        "asns": [36459, 8075, 54113],
+        "asn_owners": ["GitHub", "Microsoft Azure", "Fastly"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "GitHub Container Registry and blob CDN."
+      },
+      {
+        "service": "gcr",
+        "domains": [
+          "gcr.io",
+          "us.gcr.io",
+          "eu.gcr.io",
+          "asia.gcr.io",
+          "pkg.dev"
+        ],
+        "asns": [15169, 396982],
+        "asn_owners": ["Google LLC", "Google Cloud"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "Google Container Registry and Artifact Registry."
+      }
+    ],
+    "llm_cloud_apis": [
+      {
+        "service": "anthropic",
+        "domains": [
+          "api.anthropic.com"
+        ],
+        "asns": [398101, 13335, 16509],
+        "asn_owners": ["Anthropic", "Cloudflare", "Amazon AWS"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "Anthropic Claude API endpoint for agentic coding and sandbox workloads."
+      },
+      {
+        "service": "openai",
+        "domains": [
+          "api.openai.com",
+          "auth.openai.com"
+        ],
+        "asns": [8075, 13335],
+        "asn_owners": ["Microsoft Azure", "Cloudflare"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "OpenAI API endpoints."
+      },
+      {
+        "service": "google_gemini_vertex",
+        "domains": [
+          "generativelanguage.googleapis.com",
+          "aiplatform.googleapis.com"
+        ],
+        "asns": [15169, 396982],
+        "asn_owners": ["Google LLC", "Google Cloud"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "Google Gemini API and Vertex AI inference endpoints."
+      },
+      {
+        "service": "aws_gcp_cloudflare",
+        "domains": [
+          "s3.amazonaws.com",
+          "bedrock-runtime.us-east-1.amazonaws.com",
+          "storage.googleapis.com",
+          "api.cloudflare.com"
+        ],
+        "asns": [16509, 14618, 15169, 396982, 13335],
+        "asn_owners": ["Amazon AWS", "Amazon AWS", "Google LLC", "Google Cloud", "Cloudflare"],
+        "ports": [443],
+        "protocol": "tcp",
+        "rationale": "Core AWS, GCP, and Cloudflare object/API control planes."
+      }
+    ]
+  }
+}

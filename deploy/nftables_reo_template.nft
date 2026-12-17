@@ -1,0 +1,132 @@
+#!/usr/sbin/nft -f
+# Reo Tier 0 Graduated 4-Band Egress Enforcement Template (nftables)
+#
+# Implements the 4 graduated enforcement bands driven by Tier 1 EMA Trust T_t:
+#   - Band 1 (full_egress):       T_t > 0.7
+#   - Band 2 (throttle_web_only): 0.4 < T_t <= 0.7
+#   - Band 3 (curated_allowlist): 0.2 < T_t <= 0.4
+#   - Band 4 (cut_and_escalate):  T_t <= 0.2
+#
+# Validate syntax: sudo nft -c -f deploy/nftables_reo_template.nft
+# Apply atomically: sudo nft -f deploy/nftables_reo_template.nft
+
+table inet reo {
+    # -----------------------------------------------------------------------
+    # Dynamic VM Band Sets (populated by Go Tier 1 daemon via netlink / nft)
+    # -----------------------------------------------------------------------
+    set reo_vm_band1 {
+        type ipv4_addr
+        flags dynamic
+        comment "Band 1 (T > 0.7): full_egress VM source IPs"
+    }
+
+    set reo_vm_band2 {
+        type ipv4_addr
+        flags dynamic
+        comment "Band 2 (0.4 < T <= 0.7): throttle_web_only VM source IPs"
+    }
+
+    set reo_vm_band3 {
+        type ipv4_addr
+        flags dynamic
+        comment "Band 3 (0.2 < T <= 0.4): curated_allowlist VM source IPs"
+    }
+
+    set reo_vm_band4 {
+        type ipv4_addr
+        flags dynamic
+        comment "Band 4 (T <= 0.2): cut_and_escalate VM source IPs"
+    }
+
+    # Optional O(1) verdict map alternative for atomic per-VM band transitions
+    map reo_vm_band_vmap {
+        type ipv4_addr : verdict
+        comment "O(1) VM IP -> graduated band chain verdict map"
+    }
+
+    # -----------------------------------------------------------------------
+    # Destination Sets (DNS-to-IP correlation, allowlist, and flood blocklist)
+    # -----------------------------------------------------------------------
+    set reo_curated_allowlist {
+        type ipv4_addr
+        flags interval
+        comment "Resolved CIDRs/IPs from configs/curated_allowlist.json (PyPI, npm, GitHub, Docker, LLM APIs)"
+    }
+
+    set reo_dns_resolved {
+        type ipv4_addr
+        flags dynamic,timeout
+        timeout 5m
+        comment "DNS-proxy resolved destination IPs (TTL-bounded for direct-to-IP enforcement)"
+    }
+
+    set reo_dst_blocklist {
+        type ipv4_addr
+        flags dynamic,timeout
+        timeout 15m
+        comment "Destination IPs blocked by leaky-bucket safety fuse or Tier 2 HDBSCAN confirmation"
+    }
+
+    # -----------------------------------------------------------------------
+    # Graduated Band Enforcement Chains
+    # -----------------------------------------------------------------------
+    chain full_egress {
+        # Safety fuse: block known DoS flood / Tier 2 confirmed malicious targets
+        ip daddr @reo_dst_blocklist counter drop
+        counter accept
+    }
+
+    chain throttle_web_only {
+        ip daddr @reo_dst_blocklist counter drop
+
+        # Permit sandbox DNS proxy lookups (UDP/TCP 53)
+        udp dport 53 counter accept
+        tcp dport 53 counter accept
+
+        # Block non-80/443 ports (stops SSH brute-force, Stratum 3333/4444, raw relays)
+        meta l4proto { tcp, udp } th dport != { 80, 443 } counter drop
+
+        # Block direct raw-IP connections (must be preceded by sandbox DNS lookup)
+        ip daddr != @reo_dns_resolved counter drop
+
+        # Bandwidth throttle (2 Mbps ~= 250 kbytes/second)
+        limit rate over 250 kbytes/second counter drop
+        counter accept
+    }
+
+    chain curated_allowlist {
+        ip daddr @reo_dst_blocklist counter drop
+
+        # Permit sandbox DNS proxy lookups (UDP/TCP 53)
+        udp dport 53 counter accept
+        tcp dport 53 counter accept
+
+        # Band 3 permits HTTPS (TCP/443) ONLY to DNS-preceded curated allowlist targets
+        tcp dport 443 ip daddr @reo_curated_allowlist ip daddr @reo_dns_resolved limit rate over 125 kbytes/second counter drop
+        tcp dport 443 ip daddr @reo_curated_allowlist ip daddr @reo_dns_resolved counter accept
+
+        # Drop all non-allowlisted egress
+        counter drop
+    }
+
+    chain cut_and_escalate {
+        # Band 4: drop all VM egress immediately; Tier 2 deep inspection runs out-of-band
+        counter drop
+    }
+
+    # -----------------------------------------------------------------------
+    # Host Forward Hook (VM tap/veth egress -> external uplink)
+    # -----------------------------------------------------------------------
+    chain vm_egress {
+        type filter hook forward priority filter; policy accept;
+
+        # Fast O(1) verdict-map dispatch if daemon populates reo_vm_band_vmap
+        ip saddr vmap @reo_vm_band_vmap
+
+        # Dynamic set dispatch (most restrictive band evaluated first)
+        ip saddr @reo_vm_band4 jump cut_and_escalate
+        ip saddr @reo_vm_band3 jump curated_allowlist
+        ip saddr @reo_vm_band2 jump throttle_web_only
+        ip saddr @reo_vm_band1 jump full_egress
+    }
+}

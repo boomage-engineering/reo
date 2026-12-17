@@ -1,0 +1,145 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Account trust priors, EMA smoothing parameters, 4-band graduated enforcement cutoffs, and periodic Async Jev 40/30/20/10 sampling budget.",
+  "ema": {
+    "alpha": 0.70,
+    "formula": "T_t = alpha * T_{t-1} + (1 - alpha) * s_t",
+    "poll_interval_seconds": {
+      "min": 5,
+      "default": 10,
+      "max": 15
+    },
+    "safety_fuse": {
+      "severe_overflow_count": 3,
+      "severe_margin_cutoff": -0.5,
+      "immediate_barred_pattern": "dst_ip_flood"
+    }
+  },
+  "account_priors": {
+    "default_fallback": 0.50,
+    "tiers": [
+      {
+        "name": "anonymous_or_new_free",
+        "t0": 0.50,
+        "criteria": {
+          "plan_tiers": ["anonymous", "free"],
+          "account_age_buckets": ["lt_1h", "1h_24h"],
+          "prior_clean_windows_buckets": ["0", "1_10"]
+        },
+        "rationale": "Cautious prior for throwaway VPN-registered or brand-new free accounts (Purpleurchin/GitHub Actions fork abuse)."
+      },
+      {
+        "name": "verified_free_or_new_paid",
+        "t0": 0.70,
+        "criteria": {
+          "free_established": {
+            "plan_tiers": ["free"],
+            "account_age_buckets": ["1d_7d", "7d_30d", "gt_30d"],
+            "or_prior_clean_windows_buckets": ["11_100", "gt_100"]
+          },
+          "anonymous_long_clean": {
+            "plan_tiers": ["anonymous"],
+            "prior_clean_windows_buckets": ["gt_100"]
+          },
+          "paid_new": {
+            "plan_tiers": ["pro", "enterprise"],
+            "account_age_buckets": ["lt_1h", "1h_24h", "1d_7d"],
+            "prior_clean_windows_buckets": ["0", "1_10", "11_100"]
+          }
+        },
+        "rationale": "Verified or moderately established accounts start near full_egress threshold and move up quickly on clean windows."
+      },
+      {
+        "name": "established_paid",
+        "t0": 0.85,
+        "criteria": {
+          "plan_tiers": ["pro", "enterprise"],
+          "account_age_buckets": ["7d_30d", "gt_30d"],
+          "or_prior_clean_windows_buckets": ["gt_100"]
+        },
+        "rationale": "Established paid tenants with clean history start firmly inside full_egress to eliminate FP blast radius on heavy dev bursts."
+      }
+    ]
+  },
+  "enforcement_bands": [
+    {
+      "band_id": 0,
+      "name": "full_egress",
+      "nft_set": "reo_vm_band1",
+      "min_exclusive": 0.7,
+      "max_inclusive": 1.0,
+      "max_tcp_udp_conns": 512,
+      "throttle_bps_limit": 0,
+      "drop_raw_ip": false,
+      "drop_non_web_ports": false,
+      "allowlist_only": false,
+      "block_all_egress": false,
+      "triggers_tier2": false,
+      "description": "T > 0.7: Full normal internet egress (per-IP leaky-bucket safety fuse still active)."
+    },
+    {
+      "band_id": 1,
+      "name": "throttle_web_only",
+      "nft_set": "reo_vm_band2",
+      "min_exclusive": 0.4,
+      "max_inclusive": 0.7,
+      "max_tcp_udp_conns": 128,
+      "throttle_bps_limit": 2000000,
+      "drop_raw_ip": true,
+      "drop_non_web_ports": true,
+      "allowlist_only": false,
+      "block_all_egress": false,
+      "triggers_tier2": false,
+      "description": "0.4 < T <= 0.7: Throttle to 2 Mbps, block non-80/443 ports, block direct raw-IP connections."
+    },
+    {
+      "band_id": 2,
+      "name": "curated_allowlist",
+      "nft_set": "reo_vm_band3",
+      "min_exclusive": 0.2,
+      "max_inclusive": 0.4,
+      "max_tcp_udp_conns": 64,
+      "throttle_bps_limit": 1000000,
+      "drop_raw_ip": true,
+      "drop_non_web_ports": true,
+      "allowlist_only": true,
+      "block_all_egress": false,
+      "triggers_tier2": false,
+      "description": "0.2 < T <= 0.4: Throttle to 1 Mbps and restrict egress strictly to curated allowlist + DNS."
+    },
+    {
+      "band_id": 3,
+      "name": "cut_and_escalate",
+      "nft_set": "reo_vm_band4",
+      "min_inclusive": 0.0,
+      "max_inclusive": 0.2,
+      "max_tcp_udp_conns": 0,
+      "throttle_bps_limit": 0,
+      "drop_raw_ip": true,
+      "drop_non_web_ports": true,
+      "allowlist_only": true,
+      "block_all_egress": true,
+      "triggers_tier2": true,
+      "description": "T <= 0.2: Cut egress immediately and trigger Tier 2 deep inspection (<1% target)."
+    }
+  ],
+  "periodic_jev_audit": {
+    "enabled": true,
+    "fail_open": true,
+    "audit_interval_seconds": 300,
+    "default_budget_per_cycle": 100,
+    "near_threshold_margin": 0.15,
+    "stratum_weights": {
+      "HIGH_TRUST_ALLOWED": 0.40,
+      "MID_BAND_NEAR_THRESHOLD": 0.30,
+      "RESTRICTED_OR_CUT": 0.20,
+      "TIER2_NOVEL_CLUSTER": 0.10
+    },
+    "stratum_descriptions": {
+      "HIGH_TRUST_ALLOWED": "40% sample of T > 0.7 allowed VMs to measure silent False Negative miss rate.",
+      "MID_BAND_NEAR_THRESHOLD": "30% sample of 0.4 < T <= 0.7 or small positive heuristic margin (<= 0.15) to catch threshold-hugging evasion.",
+      "RESTRICTED_OR_CUT": "20% sample of T <= 0.4 VMs to measure False Positive blast radius on legitimate noisy dev traffic.",
+      "TIER2_NOVEL_CLUSTER": "10% sample of Tier 2 escalated VMs and HDBSCAN novel_outlier TLS clusters."
+    }
+  }
+}
