@@ -19,9 +19,13 @@ Maintained by the Coordinator (`Gemini 4 Neon (XHigh)`) from reports by `vuln-cr
 | **VULN-013** | HIGH | `reo/engine/scorer.py` | Compiled GBDT tree walker ignores `missing_type` (`None`/`Zero`/`NaN`), diverging by up to `0.604` from `Booster.predict`; `Tier1Scorer.load` uses unsafe `pickle.loads` (RCE risk on untrusted artifact). | `rev-engine` (#31) | `IN_PROGRESS` (`engine-impl`) | — |
 | **VULN-014** | HIGH | `reo/engine/trust.py` | Severe leaky-bucket fuse trips on 1 overflow (`margin=-0.5`), making `severe_overflow_count=3` dead code; `NaN` permanently poisons EMA trust state `T_t`. | `rev-engine` (#31) | `IN_PROGRESS` (`engine-impl`) | — |
 | **VULN-015** | MEDIUM | `reo/engine/controller.py` | Unvalidated `nft_table` allows nftables syntax injection (`"inet reo; flush ruleset"`) in `SubprocessNftBpfBackend`. | `rev-engine` (#31) | `IN_PROGRESS` (`engine-impl`) | — |
+| **VULN-016** | HIGH | `reo/collector/sketch.py` | Wire-incompatible `HyperLogLog64` vs `bpf/reo_sketch_math.h` AND port 53 DNS packets miscounted as `raw_ip_conns` (inflating false positives on DNS-heavy VMs). | `rev-collector` (#36) | `IN_PROGRESS` (`collector-impl`) | — |
+| **VULN-017** | MEDIUM | `reo/collector/sketch.py` | Unbounded `_vm_stats` dict in `DNSProxyCache` causes host memory leak under ephemeral VM churn/flooding; `_clamp01(NaN)` in `poller.py` leaks `NaN`. | `rev-collector` (#36) | `IN_PROGRESS` (`collector-impl`) | — |
+| **VULN-018** | HIGH | `reo/collector/simulator.py` | Trivial simulator leakage on `tls_cipher_suite_mean` (94.4% 1-feature accuracy) & `interactive_io_ratio` (`L*=0.90` at 50/50); physical invariant violations & missing MTU/p10 clamps in `apply_proxy_flow_shaping`. | `rev-collector` (#36) | `IN_PROGRESS` (`collector-impl`) | — |
 
 ---
 
 ## Update Log
 - `2026-12-17 03:32` — Initialized tracker with verified findings from `rev-bpf` (#23) and `rev-auditor` (#27); remediation dispatched to `bpf-impl` (#28) and `auditor-impl` (#30).
 - `2026-12-17 03:33` — Logged `VULN-010`..`VULN-015` from `rev-engine` (#31); remediation dispatched to `engine-impl`.
+- `2026-12-17 03:34` — Logged `VULN-016`..`VULN-018` from `rev-collector` (#36); remediation dispatched to `collector-impl`.
