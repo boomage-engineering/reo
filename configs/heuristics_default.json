@@ -6,7 +6,7 @@
   "description": "Default thresholds, severities, barred patterns, and research/case-study rationale for Reo's 9 Tier 1 baseline and intent heuristic rules (matching reo/engine/heuristics.py).",
   "rules": {
     "H_DST_IP_LEAKY_BUCKET": {
-      "threshold": 1000.0,
+      "threshold": 1.0,
       "severity": 0.95,
       "barred_pattern": "dst_ip_flood",
       "scale_floor": 1.0,
@@ -14,7 +14,7 @@
       "description": "Single-target DoS leaky bucket overflow or near-cap fill",
       "papers": ["arXiv:2608.27511", "arXiv:2410.20244"],
       "case_studies": ["docs/CONTEXT.md (Baseline Defenses)"],
-      "rationale": "Preserves the proven per-(VM, Dst IP) leaky-bucket packet counter directly in Tier 0 eBPF LRU maps to stop volumetric single-target DoS floods and trigger the hard safety fuse on severe overflows."
+      "rationale": "Preserves the proven per-(VM, Dst IP) leaky-bucket packet counter directly in Tier 0 eBPF LRU maps using normalized bucket fill (tokens / bucket_threshold in [0, 2.0]) to stop volumetric single-target DoS floods and trigger the hard safety fuse on severe overflows."
     },
     "H_FREE_CONN_CAP": {
       "threshold": 256.0,

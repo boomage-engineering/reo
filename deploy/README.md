@@ -90,8 +90,8 @@ sudo nft -f deploy/nftables_reo_template.nft
 ```
 
 This creates `table inet reo` with:
-- Dynamic VM sets `@reo_vm_band1` (`full_egress`), `@reo_vm_band2` (`throttle_web_only`), `@reo_vm_band3` (`curated_allowlist`), `@reo_vm_band4` (`cut_and_escalate`), and verdict map `@reo_vm_band_vmap`.
-- Destination sets `@reo_curated_allowlist` (populated from `configs/curated_allowlist.json`), `@reo_dns_resolved` (5m TTL from DNS proxy), and `@reo_dst_blocklist` (15m TTL from leaky-bucket/Tier 2 events).
+- Dynamic VM sets `@reo_vm_band1` (`full_egress`), `@reo_vm_band2` (`throttle_web_only`), `@reo_vm_band3` (`curated_allowlist`), `@reo_vm_band4` (`cut_and_escalate`), IPv6 counterparts `@reo_vm_band1_v6..4_v6`, and verdict map `@reo_vm_band_vmap`.
+- Destination/correlation sets `@reo_dns_proxy` (sandbox DNS proxy target(s) allowed on port 53), `@reo_curated_allowlist` (populated from `configs/curated_allowlist.json`), `@reo_dns_resolved` (per-VM `ipv4_addr . ipv4_addr` 5m TTL set from DNS proxy), and `@reo_dst_blocklist` (15m TTL from leaky-bucket/Tier 2 events).
 
 ---
 

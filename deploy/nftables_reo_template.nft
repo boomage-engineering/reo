@@ -7,6 +7,13 @@
 #   - Band 3 (curated_allowlist): 0.2 < T_t <= 0.4
 #   - Band 4 (cut_and_escalate):  T_t <= 0.2
 #
+# Security Hardening (VULN-022):
+#   - Explicit IPv6 drop in restricted bands (and IPv6 dispatch sets) prevents IPv6 bypass
+#   - Port 53 restricted strictly to @reo_dns_proxy with per-VM rate meters
+#   - @reo_dns_resolved is keyed per-VM (ipv4_addr . ipv4_addr) preventing cross-VM leakage
+#   - Bandwidth throttling uses per-VM `meter` rules (not chain-global limits)
+#   - Non-TCP/UDP protocols (ICMP/GRE/ESP) dropped in restricted bands
+#
 # Validate syntax: sudo nft -c -f deploy/nftables_reo_template.nft
 # Apply atomically: sudo nft -f deploy/nftables_reo_template.nft
 
@@ -17,25 +24,50 @@ table inet reo {
     set reo_vm_band1 {
         type ipv4_addr
         flags dynamic
-        comment "Band 1 (T > 0.7): full_egress VM source IPs"
+        comment "Band 1 (T > 0.7): full_egress VM source IPv4s"
     }
 
     set reo_vm_band2 {
         type ipv4_addr
         flags dynamic
-        comment "Band 2 (0.4 < T <= 0.7): throttle_web_only VM source IPs"
+        comment "Band 2 (0.4 < T <= 0.7): throttle_web_only VM source IPv4s"
     }
 
     set reo_vm_band3 {
         type ipv4_addr
         flags dynamic
-        comment "Band 3 (0.2 < T <= 0.4): curated_allowlist VM source IPs"
+        comment "Band 3 (0.2 < T <= 0.4): curated_allowlist VM source IPv4s"
     }
 
     set reo_vm_band4 {
         type ipv4_addr
         flags dynamic
-        comment "Band 4 (T <= 0.2): cut_and_escalate VM source IPs"
+        comment "Band 4 (T <= 0.2): cut_and_escalate VM source IPv4s"
+    }
+
+    # IPv6 VM source sets so IPv6 traffic routes into the same band enforcement
+    set reo_vm_band1_v6 {
+        type ipv6_addr
+        flags dynamic
+        comment "Band 1 (T > 0.7): full_egress VM source IPv6s"
+    }
+
+    set reo_vm_band2_v6 {
+        type ipv6_addr
+        flags dynamic
+        comment "Band 2 (0.4 < T <= 0.7): throttle_web_only VM source IPv6s"
+    }
+
+    set reo_vm_band3_v6 {
+        type ipv6_addr
+        flags dynamic
+        comment "Band 3 (0.2 < T <= 0.4): curated_allowlist VM source IPv6s"
+    }
+
+    set reo_vm_band4_v6 {
+        type ipv6_addr
+        flags dynamic
+        comment "Band 4 (T <= 0.2): cut_and_escalate VM source IPv6s"
     }
 
     # Optional O(1) verdict map alternative for atomic per-VM band transitions
@@ -45,8 +77,13 @@ table inet reo {
     }
 
     # -----------------------------------------------------------------------
-    # Destination Sets (DNS-to-IP correlation, allowlist, and flood blocklist)
+    # Destination & Correlation Sets
     # -----------------------------------------------------------------------
+    set reo_dns_proxy {
+        type ipv4_addr
+        comment "Trusted host sandbox DNS proxy IP(s); only permitted port 53 targets"
+    }
+
     set reo_curated_allowlist {
         type ipv4_addr
         flags interval
@@ -54,10 +91,10 @@ table inet reo {
     }
 
     set reo_dns_resolved {
-        type ipv4_addr
+        type ipv4_addr . ipv4_addr
         flags dynamic,timeout
         timeout 5m
-        comment "DNS-proxy resolved destination IPs (TTL-bounded for direct-to-IP enforcement)"
+        comment "Per-VM (vm_ip . resolved_dst_ip) TTL cache populated by sandbox DNS proxy"
     }
 
     set reo_dst_blocklist {
@@ -77,40 +114,59 @@ table inet reo {
     }
 
     chain throttle_web_only {
+        # Fail-closed on IPv6 in restricted bands
+        meta nfproto ipv6 counter drop
+
         ip daddr @reo_dst_blocklist counter drop
 
-        # Permit sandbox DNS proxy lookups (UDP/TCP 53)
-        udp dport 53 counter accept
-        tcp dport 53 counter accept
+        # Drop non-TCP/UDP protocols (ICMP, GRE, ESP, etc.)
+        meta l4proto != { tcp, udp } counter drop
 
-        # Block non-80/443 ports (stops SSH brute-force, Stratum 3333/4444, raw relays)
-        meta l4proto { tcp, udp } th dport != { 80, 443 } counter drop
+        # Permit DNS (53) ONLY to the trusted sandbox DNS proxy with per-VM rate cap
+        ip daddr @reo_dns_proxy udp dport 53 meter reo_band2_dns_udp { ip saddr limit rate over 50/second } counter drop
+        ip daddr @reo_dns_proxy udp dport 53 counter accept
+        ip daddr @reo_dns_proxy tcp dport 53 meter reo_band2_dns_tcp { ip saddr limit rate over 20/second } counter drop
+        ip daddr @reo_dns_proxy tcp dport 53 counter accept
+        meta l4proto { tcp, udp } th dport 53 counter drop
 
-        # Block direct raw-IP connections (must be preceded by sandbox DNS lookup)
-        ip daddr != @reo_dns_resolved counter drop
+        # Restrict to web ports (TCP 80/443, UDP 443 QUIC; drop UDP/80 and all non-web ports)
+        tcp dport != { 80, 443 } counter drop
+        udp dport != 443 counter drop
 
-        # Bandwidth throttle (2 Mbps ~= 250 kbytes/second)
-        limit rate over 250 kbytes/second counter drop
+        # Block direct raw-IP connections (strictly per-VM DNS-preceded)
+        ip saddr . ip daddr != @reo_dns_resolved counter drop
+
+        # Per-VM bandwidth throttle (2 Mbps ~= 250 kbytes/second)
+        meter reo_band2_rate { ip saddr limit rate over 250 kbytes/second } counter drop
         counter accept
     }
 
     chain curated_allowlist {
+        # Fail-closed on IPv6 in restricted bands
+        meta nfproto ipv6 counter drop
+
         ip daddr @reo_dst_blocklist counter drop
 
-        # Permit sandbox DNS proxy lookups (UDP/TCP 53)
-        udp dport 53 counter accept
-        tcp dport 53 counter accept
+        # Drop non-TCP/UDP protocols (ICMP, GRE, ESP, etc.)
+        meta l4proto != { tcp, udp } counter drop
 
-        # Band 3 permits HTTPS (TCP/443) ONLY to DNS-preceded curated allowlist targets
-        tcp dport 443 ip daddr @reo_curated_allowlist ip daddr @reo_dns_resolved limit rate over 125 kbytes/second counter drop
-        tcp dport 443 ip daddr @reo_curated_allowlist ip daddr @reo_dns_resolved counter accept
+        # Permit DNS (53) ONLY to the trusted sandbox DNS proxy with per-VM rate cap
+        ip daddr @reo_dns_proxy udp dport 53 meter reo_band3_dns_udp { ip saddr limit rate over 30/second } counter drop
+        ip daddr @reo_dns_proxy udp dport 53 counter accept
+        ip daddr @reo_dns_proxy tcp dport 53 meter reo_band3_dns_tcp { ip saddr limit rate over 10/second } counter drop
+        ip daddr @reo_dns_proxy tcp dport 53 counter accept
 
-        # Drop all non-allowlisted egress
+        # Band 3 permits HTTPS (TCP/443) ONLY to per-VM DNS-preceded curated allowlist targets
+        tcp dport 443 ip daddr @reo_curated_allowlist ip saddr . ip daddr @reo_dns_resolved meter reo_band3_rate { ip saddr limit rate over 125 kbytes/second } counter drop
+        tcp dport 443 ip daddr @reo_curated_allowlist ip saddr . ip daddr @reo_dns_resolved counter accept
+
+        # Default deny all other egress in Band 3
         counter drop
     }
 
     chain cut_and_escalate {
-        # Band 4: drop all VM egress immediately; Tier 2 deep inspection runs out-of-band
+        # Band 4: drop all IPv4 and IPv6 egress immediately; Tier 2 runs out-of-band
+        meta nfproto ipv6 counter drop
         counter drop
     }
 
@@ -119,6 +175,13 @@ table inet reo {
     # -----------------------------------------------------------------------
     chain vm_egress {
         type filter hook forward priority filter; policy accept;
+
+        # IPv6 dispatch (most restrictive first; unmapped IPv6 fails closed)
+        ip6 saddr @reo_vm_band4_v6 jump cut_and_escalate
+        ip6 saddr @reo_vm_band3_v6 jump curated_allowlist
+        ip6 saddr @reo_vm_band2_v6 jump throttle_web_only
+        ip6 saddr @reo_vm_band1_v6 jump full_egress
+        meta nfproto ipv6 counter drop
 
         # Fast O(1) verdict-map dispatch if daemon populates reo_vm_band_vmap
         ip saddr vmap @reo_vm_band_vmap

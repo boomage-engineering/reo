@@ -25,9 +25,14 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+UMask=0077
 ReadOnlyPaths=/etc/reo /sys/fs/cgroup
 ReadWritePaths=/sys/fs/bpf/reo /var/lib/reo /run/reo
 

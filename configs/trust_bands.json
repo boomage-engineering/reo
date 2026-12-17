@@ -3,7 +3,9 @@
   "description": "Account trust priors, EMA smoothing parameters, 4-band graduated enforcement cutoffs, and periodic Async Jev 40/30/20/10 sampling budget.",
   "ema": {
     "alpha": 0.70,
-    "formula": "T_t = alpha * T_{t-1} + (1 - alpha) * s_t",
+    "alpha_down": 0.50,
+    "alpha_up": 0.90,
+    "formula": "T_t = alpha_eff * T_{t-1} + (1 - alpha_eff) * s_t (alpha_down=0.50 when s_t < T_{t-1}, alpha_up=0.90 when s_t > T_{t-1})",
     "poll_interval_seconds": {
       "min": 5,
       "default": 10,
@@ -12,6 +14,7 @@
     "safety_fuse": {
       "severe_overflow_count": 3,
       "severe_margin_cutoff": -0.5,
+      "clamp_trust_max": 0.40,
       "immediate_barred_pattern": "dst_ip_flood"
     }
   },

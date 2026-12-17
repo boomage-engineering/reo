@@ -85,6 +85,7 @@ def test_heuristics_default_matches_engine() -> None:
 
     assert set(cfg_rules.keys()) == set(code_by_id.keys())
     assert list(cfg_rules.keys()) == [r.rule_id for r in default_rules]
+    assert cfg_rules["H_DST_IP_LEAKY_BUCKET"]["threshold"] == pytest.approx(1.0)
 
     for rule_id, rule in code_by_id.items():
         item = cfg_rules[rule_id]
@@ -105,7 +106,10 @@ def test_trust_bands_partition_priors_and_jev_budget() -> None:
     # EMA defaults
     tracker = TrustTracker()
     assert cfg["ema"]["alpha"] == pytest.approx(tracker.alpha)
+    assert cfg["ema"]["alpha_down"] == pytest.approx(tracker.alpha_down)
+    assert cfg["ema"]["alpha_up"] == pytest.approx(tracker.alpha_up)
     assert cfg["ema"]["safety_fuse"]["severe_overflow_count"] == tracker.severe_overflow_count
+    assert cfg["ema"]["safety_fuse"]["clamp_trust_max"] == pytest.approx(0.40)
 
     # Account priors match prior_from_tenant()
     priors = {t["name"]: t["t0"] for t in cfg["account_priors"]["tiers"]}
@@ -162,7 +166,23 @@ def test_trust_bands_partition_priors_and_jev_budget() -> None:
     assert jev_cfg["near_threshold_margin"] == pytest.approx(default_sampler.near_threshold_margin)
 
 
-def test_nftables_template_balanced_braces_and_sets() -> None:
+def _extract_block(text: str, header_regex: str) -> str:
+    match = re.search(header_regex + r"\s*\{", text)
+    assert match, f"Missing block matching {header_regex}"
+    start = match.end()
+    depth = 1
+    idx = start
+    while idx < len(text) and depth > 0:
+        if text[idx] == "{":
+            depth += 1
+        elif text[idx] == "}":
+            depth -= 1
+        idx += 1
+    assert depth == 0
+    return text[start : idx - 1]
+
+
+def test_nftables_template_balanced_braces_sets_and_hardening() -> None:
     nft_path = DEPLOY_DIR / "nftables_reo_template.nft"
     assert nft_path.is_file()
     raw = nft_path.read_text(encoding="utf-8")
@@ -189,12 +209,39 @@ def test_nftables_template_balanced_braces_and_sets() -> None:
         "reo_vm_band2",
         "reo_vm_band3",
         "reo_vm_band4",
+        "reo_vm_band1_v6",
+        "reo_vm_band2_v6",
+        "reo_vm_band3_v6",
+        "reo_vm_band4_v6",
+        "reo_dns_proxy",
         "reo_curated_allowlist",
         "reo_dns_resolved",
         "reo_dst_blocklist",
     ):
         assert re.search(rf"\bset\s+{set_name}\b", stripped), f"Missing set declaration {set_name}"
         assert f"@{set_name}" in stripped, f"Set @{set_name} is never referenced in rules"
+
+    # VULN-022: Composite per-VM DNS resolved set
+    dns_resolved_block = _extract_block(stripped, r"\bset\s+reo_dns_resolved")
+    assert "type ipv4_addr . ipv4_addr" in dns_resolved_block
+    assert "ip saddr . ip daddr != @reo_dns_resolved" in stripped
+    assert "ip saddr . ip daddr @reo_dns_resolved" in stripped
+
+    # VULN-022: IPv6 dropped explicitly in all 3 restricted band chains
+    for restricted in ("throttle_web_only", "curated_allowlist", "cut_and_escalate"):
+        chain_body = _extract_block(stripped, rf"\bchain\s+{restricted}")
+        assert "meta nfproto ipv6 counter drop" in chain_body
+
+    # VULN-022: Port 53 restricted to @reo_dns_proxy + per-VM meters + non-TCP/UDP dropped
+    band2_body = _extract_block(stripped, r"\bchain\s+throttle_web_only")
+    assert "ip daddr @reo_dns_proxy" in band2_body
+    assert "meta l4proto != { tcp, udp } counter drop" in band2_body
+    assert "meter reo_band2_rate { ip saddr limit rate over 250 kbytes/second }" in band2_body
+
+    band3_body = _extract_block(stripped, r"\bchain\s+curated_allowlist")
+    assert "ip daddr @reo_dns_proxy" in band3_body
+    assert "meta l4proto != { tcp, udp } counter drop" in band3_body
+    assert "meter reo_band3_rate { ip saddr limit rate over 125 kbytes/second }" in band3_body
 
 
 def test_systemd_unit_hardening_directives() -> None:
@@ -215,6 +262,11 @@ def test_systemd_unit_hardening_directives() -> None:
     assert {"CAP_BPF", "CAP_NET_ADMIN"}.issubset(caps)
     assert svc["ProtectSystem"] == "strict"
     assert svc["NoNewPrivileges"] == "yes"
+    assert svc["ProtectKernelTunables"] == "yes"
+    assert svc["PrivateDevices"] == "yes"
+    assert svc["ProtectClock"] == "yes"
+    assert svc["ProtectHostname"] == "yes"
+    assert svc["UMask"] == "0077"
     assert "MemoryMax" in svc
     assert "CPUQuota" in svc
     assert "ExecStart" in svc
