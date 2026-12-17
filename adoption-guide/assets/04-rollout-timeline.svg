@@ -1,165 +1,135 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-labelledby="title desc">
-  <title id="title">Reo 4-Phase Zero-Downtime Adoption Roadmap</title>
-  <desc id="desc">Four-week rollout roadmap from Week 1 Shadow Telemetry through Week 2 Band 2 Soft Throttling, Week 3 Full 4-Band Enforcement and Tier 2, to Week 4 Periodic Jev Grading and HBM GPU SecJev Distillation.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-labelledby="title desc">
+  <title id="title">Reo Four-Phase Zero-Downtime Adoption Roadmap</title>
+  <desc id="desc">Minimal ink-on-paper four-week rollout timeline: Week 1 Shadow Telemetry, Week 2 Band 2 Soft Throttling, Week 3 Full 4-Band Enforcement and Tier 2, Week 4 Periodic Jev Grading and HBM GPU Distillation.</desc>
   <defs>
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0B1120"/>
-      <stop offset="100%" stop-color="#111827"/>
-    </linearGradient>
-    <linearGradient id="progressBar" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="35%" stop-color="#F59E0B"/>
-      <stop offset="70%" stop-color="#EF4444"/>
-      <stop offset="100%" stop-color="#A78BFA"/>
-    </linearGradient>
-    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94A3B8"/>
+    <pattern id="dot-lattice" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#cccccc"/>
+    </pattern>
+    <radialGradient id="lattice-fade" cx="50%" cy="30%" r="70%">
+      <stop offset="25%" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="fade-mask">
+      <rect width="1200" height="440" fill="url(#lattice-fade)"/>
+    </mask>
+    <marker id="arrow-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0a0a0a"/>
     </marker>
     <style>
-      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
-      .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .sans { font-family: "Geist", ui-sans-serif, system-ui, -apple-system, sans-serif; }
+      .mono { font-family: "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
     </style>
   </defs>
 
-  <!-- Canvas Background -->
-  <rect x="0" y="0" width="1200" height="560" rx="16" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="2"/>
+  <!-- Pure white paper + subtle 16px dot lattice -->
+  <rect width="1200" height="440" fill="#ffffff"/>
+  <rect width="1200" height="120" fill="url(#dot-lattice)" mask="url(#fade-mask)"/>
+  <line x1="0" y1="100" x2="1200" y2="100" stroke="#e6e6e6" stroke-width="1"/>
+
+  <!-- Outer hairline border -->
+  <rect x="0.5" y="0.5" width="1199" height="439" fill="none" stroke="#e6e6e6" stroke-width="1"/>
 
   <!-- Header -->
-  <text x="44" y="50" class="font-sans" font-size="24" font-weight="700" fill="#F8FAFC">Reo Zero-Downtime Production Adoption Roadmap</text>
-  <text x="44" y="76" class="font-sans" font-size="14" fill="#94A3B8">4-Phase progressive rollout from passive eBPF sketch telemetry to full 4-band enforcement and closed-loop Jev distillation</text>
+  <text x="40" y="38" class="mono" font-size="12" fill="#6b6b6b">adoption-guide / rollout roadmap</text>
+  <text x="40" y="72" class="sans" font-size="24" font-weight="600" fill="#0a0a0a" letter-spacing="-0.02em">Four-phase zero-downtime adoption timeline</text>
 
-  <!-- Legend / Invariant Pill -->
-  <rect x="850" y="34" width="306" height="36" rx="18" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
-  <circle cx="872" cy="52" r="5" fill="#22C55E"/>
-  <text x="886" y="57" class="font-sans" font-size="12" font-weight="600" fill="#E2E8F0">Zero Packet Shipping • 0 GPUs in Hot Path</text>
+  <!-- Zero-downtime badge (0px radius, ink hairline) -->
+  <rect x="934" y="42" width="226" height="28" fill="#ffffff" stroke="#0a0a0a" stroke-width="1"/>
+  <circle cx="950" cy="56" r="3" fill="#0a0a0a"/>
+  <text x="962" y="60" class="mono" font-size="11" fill="#0a0a0a">Shadow -> enforce -> grade</text>
 
-  <!-- Timeline Spine -->
-  <line x1="80" y1="132" x2="1120" y2="132" stroke="#1E293B" stroke-width="8" stroke-linecap="round"/>
-  <line x1="80" y1="132" x2="1120" y2="132" stroke="url(#progressBar)" stroke-width="4" stroke-linecap="round"/>
+  <!-- Ruler progress bar -->
+  <line x1="40" y1="138" x2="1160" y2="138" stroke="#cccccc" stroke-width="1"/>
+  <g stroke="#9a9a9a" stroke-width="1">
+    <line x1="40" y1="132" x2="40" y2="138"/>
+    <line x1="320" y1="132" x2="320" y2="138"/>
+    <line x1="600" y1="132" x2="600" y2="138"/>
+    <line x1="880" y1="132" x2="880" y2="138"/>
+    <line x1="1160" y1="132" x2="1160" y2="138"/>
+  </g>
+  <rect x="40" y="135" width="280" height="3" fill="#0a0a0a"/>
+  <rect x="320" y="135" width="280" height="3" fill="#3d3d3d"/>
+  <rect x="600" y="135" width="280" height="3" fill="#6b6b6b"/>
+  <rect x="880" y="135" width="280" height="3" fill="#0a0a0a"/>
 
-  <!-- Connectors between nodes -->
-  <line x1="205" y1="132" x2="435" y2="132" stroke="#64748B" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#arrowSlate)"/>
-  <line x1="485" y1="132" x2="715" y2="132" stroke="#64748B" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#arrowSlate)"/>
-  <line x1="765" y1="132" x2="995" y2="132" stroke="#64748B" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#arrowSlate)"/>
-
-  <!-- PHASE 1 -->
-  <g transform="translate(44, 165)">
-    <circle cx="136" cy="-33" r="18" fill="#0B1120" stroke="#38BDF8" stroke-width="3"/>
-    <text x="136" y="-28" text-anchor="middle" class="font-mono" font-size="13" font-weight="700" fill="#38BDF8">W1</text>
-
-    <rect x="0" y="0" width="266" height="310" rx="12" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
-    <rect x="0" y="0" width="266" height="44" rx="12" fill="#0C4A6E" fill-opacity="0.45"/>
-    <rect x="0" y="32" width="266" height="12" fill="#0C4A6E" fill-opacity="0.45"/>
-    <text x="16" y="20" class="font-mono" font-size="11" font-weight="700" fill="#38BDF8">PHASE 1 • WEEK 1</text>
-    <text x="16" y="38" class="font-sans" font-size="15" font-weight="700" fill="#F8FAFC">Shadow Telemetry Mode</text>
-
-    <text x="16" y="70" class="font-sans" font-size="12" font-weight="600" fill="#CBD5E1">Deploy &amp; Observe (0% Drops)</text>
-    <line x1="16" y1="80" x2="250" y2="80" stroke="#1E293B" stroke-width="1"/>
-
-    <text x="16" y="102" class="font-sans" font-size="12" fill="#94A3B8">• Compile &amp; attach Tier 0 eBPF</text>
-    <text x="26" y="119" class="font-mono" font-size="11" fill="#7DD3FC">reo_xdp.bpf.o / tc fallback</text>
-    <text x="16" y="142" class="font-sans" font-size="12" fill="#94A3B8">• Wire DNS proxy correlator to</text>
-    <text x="26" y="159" class="font-mono" font-size="11" fill="#7DD3FC">vm_dns_resolved_ip_map</text>
-    <text x="16" y="182" class="font-sans" font-size="12" fill="#94A3B8">• Run Go daemon in Band 1</text>
-    <text x="26" y="199" class="font-sans" font-size="12" fill="#94A3B8">shadow mode (log T_t only)</text>
-    <text x="16" y="222" class="font-sans" font-size="12" fill="#94A3B8">• Collect benign dev baselines</text>
-    <text x="26" y="239" class="font-mono" font-size="11" fill="#94A3B8">npm / docker / git / LLM APIs</text>
-
-    <rect x="16" y="256" width="234" height="38" rx="8" fill="#082F49" stroke="#0284C7" stroke-width="1"/>
-    <text x="26" y="273" class="font-sans" font-size="11" font-weight="700" fill="#38BDF8">EXIT GATE</text>
-    <text x="26" y="287" class="font-sans" font-size="11" fill="#E2E8F0">Stack &lt;512 B • 0.00% benign cut</text>
+  <!-- 4-column rule-grid cards (0px radius, 1px hairline) -->
+  <!-- Phase 1 -->
+  <g transform="translate(40, 158)">
+    <rect width="268" height="242" fill="#ffffff" stroke="#e6e6e6" stroke-width="1"/>
+    <rect x="0" y="0" width="268" height="34" fill="#fafafa" stroke="#e6e6e6" stroke-width="1"/>
+    <rect x="0" y="0" width="38" height="34" fill="#0a0a0a"/>
+    <text x="19" y="21" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#ffffff">01</text>
+    <text x="50" y="21" class="mono" font-size="11" fill="#6b6b6b">Week 1 · shadow mode</text>
+    <text x="16" y="62" class="sans" font-size="16" font-weight="600" fill="#0a0a0a">Shadow telemetry</text>
+    <text x="16" y="88" class="mono" font-size="11" fill="#3d3d3d">- Attach XDP / tc sketches</text>
+    <text x="16" y="108" class="mono" font-size="11" fill="#3d3d3d">- Wire DNS-to-IP proxy</text>
+    <text x="16" y="128" class="mono" font-size="11" fill="#3d3d3d">- Run Go daemon dry-run</text>
+    <text x="16" y="148" class="mono" font-size="11" fill="#3d3d3d">- Log benign dev baselines</text>
+    <line x1="16" y1="176" x2="252" y2="176" stroke="#e6e6e6" stroke-width="1"/>
+    <text x="16" y="196" class="mono" font-size="10.5" fill="#6b6b6b">Exit gate</text>
+    <text x="16" y="214" class="mono" font-size="11" fill="#0a0a0a">CPU &lt; 3% · 0 drops · stack &lt; 512B</text>
+    <!-- Corner + marks -->
+    <path d="M-5 0 H5 M0 -5 V5" stroke="#9a9a9a" stroke-width="1"/>
+    <path d="M263 0 H273 M268 -5 V5" stroke="#9a9a9a" stroke-width="1"/>
   </g>
 
-  <!-- PHASE 2 -->
-  <g transform="translate(326, 165)">
-    <circle cx="136" cy="-33" r="18" fill="#0B1120" stroke="#F59E0B" stroke-width="3"/>
-    <text x="136" y="-28" text-anchor="middle" class="font-mono" font-size="13" font-weight="700" fill="#F59E0B">W2</text>
+  <line x1="308" y1="278" x2="322" y2="278" stroke="#0a0a0a" stroke-width="1.2" marker-end="url(#arrow-ink)"/>
 
-    <rect x="0" y="0" width="266" height="310" rx="12" fill="#0F172A" stroke="#F59E0B" stroke-width="1.5"/>
-    <rect x="0" y="0" width="266" height="44" rx="12" fill="#78350F" fill-opacity="0.45"/>
-    <rect x="0" y="32" width="266" height="12" fill="#78350F" fill-opacity="0.45"/>
-    <text x="16" y="20" class="font-mono" font-size="11" font-weight="700" fill="#FBBF24">PHASE 2 • WEEK 2</text>
-    <text x="16" y="38" class="font-sans" font-size="15" font-weight="700" fill="#F8FAFC">Band 2 Soft Throttling</text>
-
-    <text x="16" y="70" class="font-sans" font-size="12" font-weight="600" fill="#CBD5E1">Gentle Friction on Low Trust</text>
-    <line x1="16" y1="80" x2="250" y2="80" stroke="#1E293B" stroke-width="1"/>
-
-    <text x="16" y="102" class="font-sans" font-size="12" fill="#94A3B8">• Enable Band 2 (0.4 &lt; T &lt;= 0.7):</text>
-    <text x="26" y="119" class="font-mono" font-size="11" fill="#FCD34D">2 Mbps + TCP 80/443 + UDP 443</text>
-    <text x="16" y="142" class="font-sans" font-size="12" fill="#94A3B8">• Enforce raw-IP block in Band 2</text>
-    <text x="26" y="159" class="font-sans" font-size="12" fill="#94A3B8">(DNS-preceded traffic passes)</text>
-    <text x="16" y="182" class="font-sans" font-size="12" fill="#94A3B8">• Calibrate account priors T_0:</text>
-    <text x="26" y="199" class="font-mono" font-size="11" fill="#FCD34D">0.50 free / 0.70 / 0.85 pro</text>
-    <text x="16" y="222" class="font-sans" font-size="12" fill="#94A3B8">• Enable per-(VM, DstIP) leaky</text>
-    <text x="26" y="239" class="font-sans" font-size="12" fill="#94A3B8">bucket DoS safety fuse (T&lt;=0.40)</text>
-
-    <rect x="16" y="256" width="234" height="38" rx="8" fill="#451A03" stroke="#D97706" stroke-width="1"/>
-    <text x="26" y="273" class="font-sans" font-size="11" font-weight="700" fill="#FBBF24">EXIT GATE</text>
-    <text x="26" y="287" class="font-sans" font-size="11" fill="#E2E8F0">Cold-start IF trained • &lt;0.5% FPR</text>
+  <!-- Phase 2 -->
+  <g transform="translate(324, 158)">
+    <rect width="268" height="242" fill="#ffffff" stroke="#e6e6e6" stroke-width="1"/>
+    <rect x="0" y="0" width="268" height="34" fill="#fafafa" stroke="#e6e6e6" stroke-width="1"/>
+    <rect x="0" y="0" width="38" height="34" fill="#3d3d3d"/>
+    <text x="19" y="21" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#ffffff">02</text>
+    <text x="50" y="21" class="mono" font-size="11" fill="#6b6b6b">Week 2 · soft guardrails</text>
+    <text x="16" y="62" class="sans" font-size="16" font-weight="600" fill="#0a0a0a">Band 2 soft throttling</text>
+    <text x="16" y="88" class="mono" font-size="11" fill="#3d3d3d">- Enable priors T0=0.50/0.85</text>
+    <text x="16" y="108" class="mono" font-size="11" fill="#3d3d3d">- Activate Band 2 throttle</text>
+    <text x="16" y="128" class="mono" font-size="11" fill="#3d3d3d">- Block raw-IP &amp; non-80/443</text>
+    <text x="16" y="148" class="mono" font-size="11" fill="#3d3d3d">- Fit cold-start IsoForest</text>
+    <line x1="16" y1="176" x2="252" y2="176" stroke="#e6e6e6" stroke-width="1"/>
+    <text x="16" y="196" class="mono" font-size="10.5" fill="#6b6b6b">Exit gate</text>
+    <text x="16" y="214" class="mono" font-size="11" fill="#0a0a0a">Hard-neg npm/docker FPR = 0%</text>
   </g>
 
-  <!-- PHASE 3 -->
-  <g transform="translate(608, 165)">
-    <circle cx="136" cy="-33" r="18" fill="#0B1120" stroke="#EF4444" stroke-width="3"/>
-    <text x="136" y="-28" text-anchor="middle" class="font-mono" font-size="13" font-weight="700" fill="#EF4444">W3</text>
+  <line x1="592" y1="278" x2="606" y2="278" stroke="#0a0a0a" stroke-width="1.2" marker-end="url(#arrow-ink)"/>
 
-    <rect x="0" y="0" width="266" height="310" rx="12" fill="#0F172A" stroke="#EF4444" stroke-width="1.5"/>
-    <rect x="0" y="0" width="266" height="44" rx="12" fill="#7F1D1D" fill-opacity="0.45"/>
-    <rect x="0" y="32" width="266" height="12" fill="#7F1D1D" fill-opacity="0.45"/>
-    <text x="16" y="20" class="font-mono" font-size="11" font-weight="700" fill="#F87171">PHASE 3 • WEEK 3</text>
-    <text x="16" y="38" class="font-sans" font-size="15" font-weight="700" fill="#F8FAFC">Full 4-Band + Tier 2</text>
-
-    <text x="16" y="70" class="font-sans" font-size="12" font-weight="600" fill="#CBD5E1">Graduated Cut &amp; Deep Escalation</text>
-    <line x1="16" y1="80" x2="250" y2="80" stroke="#1E293B" stroke-width="1"/>
-
-    <text x="16" y="102" class="font-sans" font-size="12" fill="#94A3B8">• Activate Band 3 (0.2 &lt; T &lt;= 0.4):</text>
-    <text x="26" y="119" class="font-mono" font-size="11" fill="#FCA5A5">curated_allowlist.json (443)</text>
-    <text x="16" y="142" class="font-sans" font-size="12" fill="#94A3B8">• Activate Band 4 (T &lt;= 0.2):</text>
-    <text x="26" y="159" class="font-mono" font-size="11" fill="#FCA5A5">cut_and_escalate + nftables</text>
-    <text x="16" y="182" class="font-sans" font-size="12" fill="#94A3B8">• Enable Tier 2 HDBSCAN TLS</text>
-    <text x="26" y="199" class="font-sans" font-size="12" fill="#94A3B8">clustering + process snapshots</text>
-    <text x="16" y="222" class="font-sans" font-size="12" fill="#94A3B8">• Export leakage-gated GBDT</text>
-    <text x="26" y="239" class="font-mono" font-size="11" fill="#FCA5A5">reo train --export-lgb-json</text>
-
-    <rect x="16" y="256" width="234" height="38" rx="8" fill="#450A0A" stroke="#DC2626" stroke-width="1"/>
-    <text x="26" y="273" class="font-sans" font-size="11" font-weight="700" fill="#F87171">EXIT GATE</text>
-    <text x="26" y="287" class="font-sans" font-size="11" fill="#E2E8F0">Tier 2 &lt;1% fleet • 0.489 us/VM</text>
+  <!-- Phase 3 -->
+  <g transform="translate(608, 158)">
+    <rect width="268" height="242" fill="#ffffff" stroke="#e6e6e6" stroke-width="1"/>
+    <rect x="0" y="0" width="268" height="34" fill="#fafafa" stroke="#e6e6e6" stroke-width="1"/>
+    <rect x="0" y="0" width="38" height="34" fill="#b91c1c"/>
+    <text x="19" y="21" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#ffffff">03</text>
+    <text x="50" y="21" class="mono" font-size="11" fill="#6b6b6b">Week 3 · active defense</text>
+    <text x="16" y="62" class="sans" font-size="16" font-weight="600" fill="#0a0a0a">4-band + Tier 2 cut</text>
+    <text x="16" y="88" class="mono" font-size="11" fill="#3d3d3d">- Enable Band 3 allowlist</text>
+    <text x="16" y="108" class="mono" font-size="11" fill="#b91c1c">- Enable Band 4 cut (T&lt;=0.2)</text>
+    <text x="16" y="128" class="mono" font-size="11" fill="#3d3d3d">- Enable Tier 2 HDBSCAN TLS</text>
+    <text x="16" y="148" class="mono" font-size="11" fill="#3d3d3d">- Export Go LightGBM JSON</text>
+    <line x1="16" y1="176" x2="252" y2="176" stroke="#e6e6e6" stroke-width="1"/>
+    <text x="16" y="196" class="mono" font-size="10.5" fill="#6b6b6b">Exit gate</text>
+    <text x="16" y="214" class="mono" font-size="11" fill="#0a0a0a">Tier 2 &lt; 1% · cut FPR &lt;= 0.05%</text>
   </g>
 
-  <!-- PHASE 4 -->
-  <g transform="translate(890, 165)">
-    <circle cx="136" cy="-33" r="18" fill="#0B1120" stroke="#A78BFA" stroke-width="3"/>
-    <text x="136" y="-28" text-anchor="middle" class="font-mono" font-size="13" font-weight="700" fill="#A78BFA">W4</text>
+  <line x1="876" y1="278" x2="890" y2="278" stroke="#0a0a0a" stroke-width="1.2" marker-end="url(#arrow-ink)"/>
 
-    <rect x="0" y="0" width="266" height="310" rx="12" fill="#0F172A" stroke="#A78BFA" stroke-width="1.5"/>
-    <rect x="0" y="0" width="266" height="44" rx="12" fill="#4C1D95" fill-opacity="0.45"/>
-    <rect x="0" y="32" width="266" height="12" fill="#4C1D95" fill-opacity="0.45"/>
-    <text x="16" y="20" class="font-mono" font-size="11" font-weight="700" fill="#C4B5FD">PHASE 4 • WEEK 4+</text>
-    <text x="16" y="38" class="font-sans" font-size="15" font-weight="700" fill="#F8FAFC">Async Jev &amp; Distillation</text>
-
-    <text x="16" y="70" class="font-sans" font-size="12" font-weight="600" fill="#CBD5E1">Continuous Out-of-Band Grading</text>
-    <line x1="16" y1="80" x2="250" y2="80" stroke="#1E293B" stroke-width="1"/>
-
-    <text x="16" y="102" class="font-sans" font-size="12" fill="#94A3B8">• Run 5-min 40/30/20/10 Jev audit</text>
-    <text x="26" y="119" class="font-mono" font-size="11" fill="#DDD6FE">python -m reo audit --budget 100</text>
-    <text x="16" y="142" class="font-sans" font-size="12" fill="#94A3B8">• Enforce Anti-JPDH zero-string</text>
-    <text x="26" y="159" class="font-sans" font-size="12" fill="#94A3B8">sanitization before LLM judge</text>
-    <text x="16" y="182" class="font-sans" font-size="12" fill="#94A3B8">• Monitor DECAYING / NOISY rule</text>
-    <text x="26" y="199" class="font-sans" font-size="12" fill="#94A3B8">scorecards &amp; silent FN drift</text>
-    <text x="16" y="222" class="font-sans" font-size="12" fill="#94A3B8">• Distill SecJev on A100/H100:</text>
-    <text x="26" y="239" class="font-mono" font-size="11" fill="#DDD6FE">secjev_head.json + LoRA</text>
-
-    <rect x="16" y="256" width="234" height="38" rx="8" fill="#2E1065" stroke="#8B5CF6" stroke-width="1"/>
-    <text x="26" y="273" class="font-sans" font-size="11" font-weight="700" fill="#C4B5FD">STEADY STATE</text>
-    <text x="26" y="287" class="font-sans" font-size="11" fill="#E2E8F0">Fail-open Jev • L*(f)&lt;=0.85 gate</text>
+  <!-- Phase 4 -->
+  <g transform="translate(892, 158)">
+    <rect width="268" height="242" fill="#0a0a0a" stroke="#0a0a0a" stroke-width="1"/>
+    <rect x="0" y="0" width="268" height="34" fill="#161616" stroke="#2a2a2a" stroke-width="1"/>
+    <rect x="0" y="0" width="38" height="34" fill="#ffffff"/>
+    <text x="19" y="21" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#0a0a0a">04</text>
+    <text x="50" y="21" class="mono" font-size="11" fill="#8a8a8a">Week 4+ · closed loop</text>
+    <text x="16" y="62" class="sans" font-size="16" font-weight="600" fill="#f5f5f5">Jev grading &amp; HBM</text>
+    <text x="16" y="88" class="mono" font-size="11" fill="#d4d4d4">- Run 40/30/20/10 Jev audit</text>
+    <text x="16" y="108" class="mono" font-size="11" fill="#d4d4d4">- Track IPW silent FN/FP</text>
+    <text x="16" y="128" class="mono" font-size="11" fill="#d4d4d4">- Gate retrain via L*(f)</text>
+    <text x="16" y="148" class="mono" font-size="11" fill="#d4d4d4">- Distill SecJev on HBM GPU</text>
+    <line x1="16" y1="176" x2="252" y2="176" stroke="#2a2a2a" stroke-width="1"/>
+    <text x="16" y="196" class="mono" font-size="10.5" fill="#8a8a8a">Steady-state KPI</text>
+    <text x="16" y="214" class="mono" font-size="11" fill="#f5f5f5">MCC &gt; 0.95 · 0.49 us/VM CPU</text>
+    <!-- Corner + marks -->
+    <path d="M263 0 H273 M268 -5 V5" stroke="#9a9a9a" stroke-width="1"/>
+    <path d="M263 242 H273 M268 237 V247" stroke="#9a9a9a" stroke-width="1"/>
   </g>
-
-  <!-- Footer Summary Bar -->
-  <rect x="44" y="496" width="1112" height="44" rx="10" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-  <text x="64" y="523" class="font-sans" font-size="12" font-weight="600" fill="#E2E8F0">Safety Guarantee:</text>
-  <text x="178" y="523" class="font-sans" font-size="12" fill="#94A3B8">Every phase is independently reversible via </text>
-  <text x="424" y="523" class="font-mono" font-size="12" fill="#38BDF8">PolicyApplyAll</text>
-  <text x="530" y="523" class="font-sans" font-size="12" fill="#94A3B8"> / </text>
-  <text x="542" y="523" class="font-mono" font-size="12" fill="#38BDF8">nftables</text>
-  <text x="604" y="523" class="font-sans" font-size="12" fill="#94A3B8"> rollback; if Jev auditor fails, Tier 0/1/2 enforcement continues fail-open.</text>
 </svg>
