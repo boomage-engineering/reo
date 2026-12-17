@@ -17,6 +17,9 @@ DNS_HEADER_LEN = 12
 DNS_MAX_LABEL_LEN = 63
 DNS_MAX_NAME_LEN = 255
 DNS_MAX_POINTER_JUMPS = 32
+DNS_MAX_PACKET_LEN = 4096
+DNS_MAX_QDCOUNT = 16
+DNS_MAX_ANCOUNT = 64
 
 QCLASS_IN = 1
 
@@ -328,9 +331,18 @@ def _decode_rdata(
 def _parse_header(packet: bytes) -> tuple[int, int, int, int, int, int]:
     if not isinstance(packet, (bytes, bytearray, memoryview)):
         raise TypeError("packet must be bytes-like")
+    if len(packet) > DNS_MAX_PACKET_LEN:
+        raise DNSWireError(
+            f"DNS packet size {len(packet)} exceeds maximum {DNS_MAX_PACKET_LEN} bytes"
+        )
     if len(packet) < DNS_HEADER_LEN:
         raise DNSWireError(f"Packet too short for DNS header: {len(packet)} < {DNS_HEADER_LEN}")
-    return struct.unpack("!HHHHHH", packet[:DNS_HEADER_LEN])
+    txid, flags, qdcount, ancount, nscount, arcount = struct.unpack("!HHHHHH", packet[:DNS_HEADER_LEN])
+    if qdcount > DNS_MAX_QDCOUNT:
+        raise DNSWireError(f"DNS QDCOUNT {qdcount} exceeds maximum {DNS_MAX_QDCOUNT}")
+    if ancount > DNS_MAX_ANCOUNT:
+        raise DNSWireError(f"DNS ANCOUNT {ancount} exceeds maximum {DNS_MAX_ANCOUNT}")
+    return txid, flags, qdcount, ancount, nscount, arcount
 
 
 def _parse_questions(packet: bytes, offset: int, qdcount: int) -> tuple[tuple[DNSQuestion, ...], int]:

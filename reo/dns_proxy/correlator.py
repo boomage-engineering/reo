@@ -8,10 +8,11 @@ with zero raw domain or IP strings.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import socket
 import struct
-import zlib
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
@@ -190,10 +191,22 @@ class _VMTelemetryStats:
     mining_pool_hits: int = 0
 
 
-def _vm_id_to_u32(vm_id: str) -> int:
-    if vm_id.isdigit():
-        return int(vm_id) & 0xFFFFFFFF
-    return zlib.crc32(vm_id.encode("utf-8")) & 0xFFFFFFFF
+def _vm_id_to_u32(vm_id: str | int) -> int:
+    try:
+        from reo.schema import vm_id_to_u32
+
+        return vm_id_to_u32(vm_id)
+    except ImportError:
+        if isinstance(vm_id, int):
+            val = vm_id & 0xFFFFFFFF
+            return val if val != 0 else 1
+        s = str(vm_id).strip()
+        if s.isdigit():
+            val = int(s) & 0xFFFFFFFF
+            return val if val != 0 else 1
+        digest = hashlib.sha256(s.encode("utf-8")).digest()
+        val = int.from_bytes(digest[:4], "big")
+        return val if val != 0 else 1
 
 
 def _normalize_ip(ip: str) -> str:
@@ -432,11 +445,12 @@ class DNSIPCorrelator:
         self,
         vm_id: str,
         raw_packet_bytes: bytes,
-        now_ns: int,
+        now_ns: int | None = None,
         *,
         dst_asn: int | None = None,
     ) -> BPFMapUpdate | None:
         """Parse a wire-format DNS response, update cache/counters, and emit BPFMapUpdate."""
+        ts_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
         resp: DNSResponse = parse_dns_response(raw_packet_bytes)
         metrics = analyze_domain_tunneling(resp.qname, resp.qtype)
 
@@ -469,7 +483,7 @@ class DNSIPCorrelator:
             ip_asn_tier = self._classify_ip_and_asn(norm_ip, dst_asn)
             tier = self._combine_tiers(domain_tier, ip_asn_tier)
             clamped_ttl = min(self.max_ttl_s, max(0, int(ans.ttl)))
-            expires_ns = int(now_ns) + clamped_ttl * 1_000_000_000
+            expires_ns = ts_ns + clamped_ttl * 1_000_000_000
 
             self._put_cache(vm_id, norm_ip, ResolvedEntry(expires_ns=expires_ns, asn_tier=tier))
             key_bytes, val_bytes = _pack_bpf_kv(vm_id, norm_ip, expires_ns, tier)
@@ -508,11 +522,12 @@ class DNSIPCorrelator:
         self,
         vm_id: str,
         dst_ip: str,
-        now_ns: int,
+        now_ns: int | None = None,
         *,
         dst_asn: int | None = None,
     ) -> ConnectionCorrelation:
         """Correlate an outbound VM connection against the bounded DNS LRU cache."""
+        ts_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
         norm_ip = _normalize_ip(dst_ip)
         stats = self._get_stats(vm_id)
 
@@ -521,7 +536,7 @@ class DNSIPCorrelator:
 
         is_dns_preceded = False
         if entry is not None:
-            if int(now_ns) <= entry.expires_ns:
+            if ts_ns <= entry.expires_ns:
                 is_dns_preceded = True
                 vm_cache.move_to_end(norm_ip)  # type: ignore[union-attr]
                 self._global_lru.move_to_end((vm_id, norm_ip))
@@ -616,9 +631,9 @@ class DNSIPCorrelator:
             stats.low_rep_conns = 0
             stats.mining_pool_hits = 0
 
-    def evict_expired(self, now_ns: int) -> int:
+    def evict_expired(self, now_ns: int | None = None) -> int:
         """Purge expired entries across all VM caches and return count evicted."""
-        now_i = int(now_ns)
+        now_i = time.monotonic_ns() if now_ns is None else int(now_ns)
         expired: list[tuple[str, str]] = []
         for vm_id, vm_cache in self._vm_caches.items():
             for norm_ip, entry in vm_cache.items():

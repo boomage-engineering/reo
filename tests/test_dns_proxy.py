@@ -6,12 +6,16 @@ import dataclasses
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from reo.auditor.sanitizer import AntiJPDHSanitizer, assert_zero_raw_guest_strings
 from reo.dns_proxy import (
+    DNS_MAX_ANCOUNT,
+    DNS_MAX_PACKET_LEN,
+    DNS_MAX_QDCOUNT,
     QTYPE_A,
     QTYPE_AAAA,
     QTYPE_CNAME,
@@ -35,7 +39,7 @@ from reo.dns_proxy import (
     parse_dns_response,
     shannon_entropy,
 )
-from reo.schema import TELEMETRY_WINDOW_SCHEMA, validate_window
+from reo.schema import TELEMETRY_WINDOW_SCHEMA, validate_window, vm_id_to_u32
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +241,33 @@ def test_wire_pointer_loop_and_bounds_dos_protection() -> None:
     cname_loop = cname_loop[:-2] + b"\xc0\x23"
     with pytest.raises(DNSWireError, match="loop"):
         parse_dns_response(cname_loop)
+
+
+def test_wire_amplification_caps() -> None:
+    """Reject oversized DNS packets (>4096B) and excessive QDCOUNT (>16) / ANCOUNT (>64)."""
+    # 1. Oversized packet > 4096 bytes
+    oversized = build_dns_query("pypi.org", QTYPE_A) + b"\x00" * (DNS_MAX_PACKET_LEN + 1)
+    with pytest.raises(DNSWireError, match="exceeds maximum"):
+        parse_dns_query(oversized)
+    oversized_resp = build_dns_response("pypi.org", QTYPE_A, ["1.2.3.4"]) + b"\x00" * (DNS_MAX_PACKET_LEN + 1)
+    with pytest.raises(DNSWireError, match="exceeds maximum"):
+        parse_dns_response(oversized_resp)
+
+    # 2. qdcount > 16
+    q_item = encode_name("a.com") + struct.pack("!HH", QTYPE_A, 1)
+    qd_too_many = struct.pack("!HHHHHH", 0x0010, 0x0100, DNS_MAX_QDCOUNT + 1, 0, 0, 0) + q_item * (DNS_MAX_QDCOUNT + 1)
+    with pytest.raises(DNSWireError, match="QDCOUNT"):
+        parse_dns_query(qd_too_many)
+
+    # 3. ancount > 64
+    rr_item = b"\xc0\x0c" + struct.pack("!HHIH", QTYPE_A, 1, 60, 4) + b"\x01\x02\x03\x04"
+    an_too_many = (
+        struct.pack("!HHHHHH", 0x0011, 0x8180, 1, DNS_MAX_ANCOUNT + 1, 0, 0)
+        + q_item
+        + rr_item * (DNS_MAX_ANCOUNT + 1)
+    )
+    with pytest.raises(DNSWireError, match="ANCOUNT"):
+        parse_dns_response(an_too_many)
 
 
 # ---------------------------------------------------------------------------
@@ -503,3 +534,21 @@ def test_correlator_nxdomain_tunneling_and_zero_raw_domain_leakage() -> None:
     validate_window(window)
     sanitized = AntiJPDHSanitizer().sanitize(window)
     assert_zero_raw_guest_strings(sanitized)
+
+
+def test_correlator_vm_id_to_u32_parity_and_monotonic_default() -> None:
+    """Verify vm_dns_resolved_ip_map key uses reo.schema.vm_id_to_u32 and monotonic_ns default."""
+    correlator = DNSIPCorrelator()
+    pkt = build_dns_response("pypi.org", QTYPE_A, ["151.101.0.223"], ttl=60)
+
+    for vm_id in ("0", "42", "vm-1001", "sandbox-alpha"):
+        before_ns = time.monotonic_ns()
+        upd = correlator.record_dns_response(vm_id, pkt)
+        after_ns = time.monotonic_ns()
+        assert upd is not None
+        (packed_vm_u32,) = struct.unpack("=I", upd.key_bytes[:4])
+        assert packed_vm_u32 == vm_id_to_u32(vm_id)
+        assert before_ns + 60_000_000_000 <= upd.expires_ns <= after_ns + 60_000_000_000
+        corr = correlator.check_connection(vm_id, "151.101.0.223")
+        assert corr.is_dns_preceded is True
+        assert corr.asn_tier == ASNReputationTier.TRUSTED_CDN_REGISTRY

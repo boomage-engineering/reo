@@ -24,6 +24,9 @@ from reo.dns_proxy.entropy import (
     shannon_entropy,
 )
 from reo.dns_proxy.wire import (
+    DNS_MAX_ANCOUNT,
+    DNS_MAX_PACKET_LEN,
+    DNS_MAX_QDCOUNT,
     QCLASS_IN,
     QTYPE_A,
     QTYPE_AAAA,
@@ -71,6 +74,9 @@ __all__ = [
     "DNSRecordType",
     "DNSResponse",
     "DNSWireError",
+    "DNS_MAX_ANCOUNT",
+    "DNS_MAX_PACKET_LEN",
+    "DNS_MAX_QDCOUNT",
     "QCLASS_IN",
     "QTYPE_A",
     "QTYPE_AAAA",
