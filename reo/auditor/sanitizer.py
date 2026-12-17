@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 import jsonschema
@@ -17,7 +19,20 @@ class SanitizationViolationError(ValueError):
     """Raised when unapproved keys, raw guest strings, or injection markers are detected."""
 
 
-_HEURISTIC_ID_RE = re.compile(r"^H_[A-Z0-9_]{2,40}$")
+DEFAULT_REGISTERED_HEURISTICS: frozenset[str] = frozenset(
+    {
+        "H_DST_IP_LEAKY_BUCKET",
+        "H_FREE_CONN_CAP",
+        "H_FREE_CPU_CAP_NET_RATIO",
+        "H_RAW_IP_LOW_REP_ASN",
+        "H_PORT_SCAN",
+        "H_SYN_FLOOD",
+        "H_STRATUM_CADENCE",
+        "H_PROXY_FANOUT",
+        "H_DNS_TUNNELING",
+    }
+)
+
 _SAFE_NUMERIC_STR_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 
 _INJECTION_AND_RAW_STRING_RE = re.compile(
@@ -46,7 +61,8 @@ _INJECTION_AND_RAW_STRING_RE = re.compile(
     r")"
 )
 
-_FORBIDDEN_CONTROL_RE = re.compile(r"[\r\n\x00-\x08\x0b\x0c\x0e-\x1f;`]")
+_FORBIDDEN_CONTROL_RE = re.compile(r"[\r\n\x00-\x08\x0b\x0c\x0e-\x1f\u2028\u2029;`]")
+_FORBIDDEN_LINE_SEP_RE = re.compile(r"[\r\x00-\x08\x0b\x0c\x0e-\x1f\u2028\u2029;`]")
 
 _ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
     {
@@ -169,18 +185,17 @@ def _check_string_safe(value: str, field_path: str) -> None:
 
 
 def _quantize_count(value: int) -> int:
-    """Coarsely quantize non-negative integer counts to prevent exact-count covert channels."""
+    """Coarsely quantize non-negative integer counts safely for arbitrarily large ints."""
     v = max(0, int(value))
     if v <= 20:
         return v
     if v <= 100:
-        return int(round(v / 5.0) * 5)
+        return ((v + 2) // 5) * 5
     if v <= 1000:
-        return int(round(v / 25.0) * 25)
-    # Two significant digits for large byte/packet counts
-    exp = int(math.floor(math.log10(v)))
+        return ((v + 12) // 25) * 25
+    exp = len(str(v)) - 1
     step = 10 ** max(1, exp - 1)
-    return int(round(v / step) * step)
+    return ((v + step // 2) // step) * step
 
 
 def _quantize_float(value: float, field_name: str) -> float:
@@ -195,7 +210,12 @@ def _quantize_float(value: float, field_name: str) -> float:
     return round(max(0.0, fval), 2)
 
 
-def _validate_leaf_value(section: str, key: str, value: Any) -> None:
+def _validate_leaf_value(
+    section: str,
+    key: str,
+    value: Any,
+    allowed_heuristics: frozenset[str],
+) -> None:
     field_path = f"{section}.{key}" if section else key
 
     if isinstance(value, bool):
@@ -203,11 +223,22 @@ def _validate_leaf_value(section: str, key: str, value: Any) -> None:
             raise SanitizationViolationError(f"Unexpected boolean in {field_path}")
         return
 
+    if key == "tier2_escalated":
+        raise SanitizationViolationError(
+            f"Expected bool for {field_path}, got {type(value).__name__}"
+        )
+
     if isinstance(value, (int, float)):
-        if not math.isfinite(float(value)):
+        if key in ("barred_patterns", "triggered_heuristics"):
+            raise SanitizationViolationError(
+                f"Expected sequence of strings for {field_path}, got number"
+            )
+        if isinstance(value, float) and not math.isfinite(value):
             raise SanitizationViolationError(f"Non-finite float in {field_path}")
         if key in _CLOSED_ENUM_FIELDS:
-            raise SanitizationViolationError(f"Expected closed-enum string in {field_path}, got number")
+            raise SanitizationViolationError(
+                f"Expected closed-enum string in {field_path}, got number"
+            )
         return
 
     if isinstance(value, str):
@@ -240,16 +271,9 @@ def _validate_leaf_value(section: str, key: str, value: Any) -> None:
                 if not isinstance(item, str):
                     raise SanitizationViolationError(f"Non-string in {field_path}[{idx}]")
                 _check_string_safe(item, f"{field_path}[{idx}]")
-                if not _HEURISTIC_ID_RE.match(item):
+                if item not in allowed_heuristics:
                     raise SanitizationViolationError(
-                        f"Invalid heuristic ID {item!r} in {field_path}"
-                    )
-                if any(
-                    tok in item
-                    for tok in ("IGNORE", "SYSTEM", "ASSISTANT", "JAILBREAK", "HTTP", "URL")
-                ):
-                    raise SanitizationViolationError(
-                        f"Suspicious injection token in heuristic ID {item!r}"
+                        f"Unregistered heuristic ID {item!r} in {field_path}"
                     )
             return
         raise SanitizationViolationError(f"Unexpected list/tuple in {field_path}")
@@ -259,7 +283,10 @@ def _validate_leaf_value(section: str, key: str, value: Any) -> None:
     )
 
 
-def _validate_dict_payload(data: dict[str, Any]) -> None:
+def _validate_dict_payload(
+    data: Mapping[str, Any],
+    allowed_heuristics: frozenset[str],
+) -> None:
     for top_key, section_val in data.items():
         if not isinstance(top_key, str):
             raise SanitizationViolationError(f"Non-string top-level key: {top_key!r}")
@@ -270,12 +297,12 @@ def _validate_dict_payload(data: dict[str, Any]) -> None:
             )
 
         if top_key == "schema_version":
-            _validate_leaf_value("", "schema_version", section_val)
+            _validate_leaf_value("", "schema_version", section_val, allowed_heuristics)
             continue
 
-        if not isinstance(section_val, dict):
+        if not isinstance(section_val, Mapping):
             raise SanitizationViolationError(
-                f"Section {top_key!r} must be a dict, got {type(section_val).__name__}"
+                f"Section {top_key!r} must be a mapping, got {type(section_val).__name__}"
             )
 
         allowed_sec_keys = _SECTION_ALLOWED_KEYS[top_key]
@@ -287,13 +314,22 @@ def _validate_dict_payload(data: dict[str, Any]) -> None:
                 raise SanitizationViolationError(
                     f"Unapproved key {top_key}.{key} in sanitized payload"
                 )
-            _validate_leaf_value(top_key, key, val)
+            _validate_leaf_value(top_key, key, val, allowed_heuristics)
 
 
-def _validate_jev_query_string(text: str) -> None:
-    lines = text.splitlines()
+def _validate_jev_query_string(
+    text: str,
+    allowed_heuristics: frozenset[str],
+) -> None:
+    if _FORBIDDEN_LINE_SEP_RE.search(text):
+        raise SanitizationViolationError(
+            "Forbidden control or Unicode line-separator character in query string"
+        )
+    lines = text.split("\n")
     if not lines or lines[0] != _JEV_QUERY_HEADER:
-        raise SanitizationViolationError("String payload is neither valid sanitized JSON nor REO_AUDIT_CONTEXT_V1")
+        raise SanitizationViolationError(
+            "String payload is neither valid sanitized JSON nor REO_AUDIT_CONTEXT_V1"
+        )
 
     for line in lines[1:]:
         if "=" not in line:
@@ -311,7 +347,7 @@ def _validate_jev_query_string(text: str) -> None:
         if key in ("barred_patterns", "triggered_heuristics"):
             if raw_val != "none":
                 items = raw_val.split(",")
-                _validate_leaf_value(sec, key, items)
+                _validate_leaf_value(sec, key, items, allowed_heuristics)
         elif key in _CLOSED_ENUM_FIELDS:
             if raw_val not in _CLOSED_ENUM_FIELDS[key]:
                 raise SanitizationViolationError(f"Unapproved enum value {raw_val!r} in {path}")
@@ -323,25 +359,68 @@ def _validate_jev_query_string(text: str) -> None:
                 raise SanitizationViolationError(f"Non-numeric value {raw_val!r} in {path}")
 
 
+def _freeze_section(section: Mapping[str, Any]) -> Mapping[str, Any]:
+    copied: dict[str, Any] = {}
+    for k, v in section.items():
+        if isinstance(v, (list, tuple)):
+            copied[k] = tuple(v)
+        else:
+            copied[k] = v
+    return MappingProxyType(copied)
+
+
+def _unfreeze_section(section: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in section.items():
+        if isinstance(v, tuple):
+            out[k] = list(v)
+        else:
+            out[k] = v
+    return out
+
+
 @dataclass(frozen=True, slots=True)
 class SanitizedAuditContext:
-    """Quantized, closed-vocabulary TelemetryWindow representation with zero guest strings."""
+    """Immutable, quantized, closed-vocabulary TelemetryWindow with zero guest strings."""
 
     schema_version: str
-    directional_flow: dict[str, int | float]
-    fanout_scan: dict[str, int | float]
-    tls_profile: dict[str, int | float | str]
-    dns_reputation: dict[str, int | float]
-    host_context: dict[str, int | float]
-    tenant_context: dict[str, str]
-    realtime_verdict: dict[str, Any]
+    directional_flow: Mapping[str, int | float]
+    fanout_scan: Mapping[str, int | float]
+    tls_profile: Mapping[str, int | float | str]
+    dns_reputation: Mapping[str, int | float]
+    host_context: Mapping[str, int | float]
+    tenant_context: Mapping[str, str]
+    realtime_verdict: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "directional_flow", _freeze_section(self.directional_flow))
+        object.__setattr__(self, "fanout_scan", _freeze_section(self.fanout_scan))
+        object.__setattr__(self, "tls_profile", _freeze_section(self.tls_profile))
+        object.__setattr__(self, "dns_reputation", _freeze_section(self.dns_reputation))
+        object.__setattr__(self, "host_context", _freeze_section(self.host_context))
+        object.__setattr__(self, "tenant_context", _freeze_section(self.tenant_context))
+        object.__setattr__(self, "realtime_verdict", _freeze_section(self.realtime_verdict))
 
     def to_dict(self) -> dict[str, Any]:
         """Return a deep JSON-serializable dict copy (contains zero envelope metadata)."""
-        return asdict(self)
+        return {
+            "schema_version": self.schema_version,
+            "directional_flow": _unfreeze_section(self.directional_flow),
+            "fanout_scan": _unfreeze_section(self.fanout_scan),
+            "tls_profile": _unfreeze_section(self.tls_profile),
+            "dns_reputation": _unfreeze_section(self.dns_reputation),
+            "host_context": _unfreeze_section(self.host_context),
+            "tenant_context": _unfreeze_section(self.tenant_context),
+            "realtime_verdict": _unfreeze_section(self.realtime_verdict),
+        }
 
-    def to_jev_query(self) -> str:
-        """Render a deterministic, structured key=value prompt for single-pass Jev scoring."""
+    def to_jev_query(
+        self,
+        *,
+        allowed_heuristics: frozenset[str] = DEFAULT_REGISTERED_HEURISTICS,
+    ) -> str:
+        """Validate anti-JPDH invariants and render a deterministic structured prompt."""
+        assert_zero_raw_guest_strings(self, allowed_heuristics=allowed_heuristics)
         lines: list[str] = [_JEV_QUERY_HEADER, f"schema_version={self.schema_version}"]
         sections = (
             ("directional_flow", self.directional_flow),
@@ -366,15 +445,17 @@ class SanitizedAuditContext:
 
 
 def assert_zero_raw_guest_strings(
-    payload: SanitizedAuditContext | dict[str, Any] | str,
+    payload: SanitizedAuditContext | Mapping[str, Any] | str,
+    *,
+    allowed_heuristics: frozenset[str] = DEFAULT_REGISTERED_HEURISTICS,
 ) -> None:
     """Defensive scanner ensuring zero unapproved keys, raw strings, URLs, headers, or injections."""
     if isinstance(payload, SanitizedAuditContext):
-        _validate_dict_payload(payload.to_dict())
+        _validate_dict_payload(payload.to_dict(), allowed_heuristics)
         return
 
-    if isinstance(payload, dict):
-        _validate_dict_payload(payload)
+    if isinstance(payload, Mapping):
+        _validate_dict_payload(payload, allowed_heuristics)
         return
 
     if isinstance(payload, str):
@@ -390,9 +471,9 @@ def assert_zero_raw_guest_strings(
                 raise SanitizationViolationError("Invalid JSON string payload") from exc
             if not isinstance(parsed, dict):
                 raise SanitizationViolationError("JSON payload must decode to an object")
-            _validate_dict_payload(parsed)
+            _validate_dict_payload(parsed, allowed_heuristics)
             return
-        _validate_jev_query_string(payload)
+        _validate_jev_query_string(payload, allowed_heuristics)
         return
 
     raise SanitizationViolationError(
@@ -403,11 +484,22 @@ def assert_zero_raw_guest_strings(
 class AntiJPDHSanitizer:
     """Validates TelemetryWindows, strips envelope identifiers, and quantizes into SanitizedAuditContext."""
 
+    def __init__(
+        self,
+        *,
+        allowed_heuristics: frozenset[str] | tuple[str, ...] | set[str] | None = None,
+    ) -> None:
+        self.allowed_heuristics: frozenset[str] = (
+            frozenset(allowed_heuristics)
+            if allowed_heuristics is not None
+            else DEFAULT_REGISTERED_HEURISTICS
+        )
+
     def assert_zero_raw_guest_strings(
-        self, payload: SanitizedAuditContext | dict[str, Any] | str
+        self, payload: SanitizedAuditContext | Mapping[str, Any] | str
     ) -> None:
         """Scan a payload and raise SanitizationViolationError on any unapproved content."""
-        assert_zero_raw_guest_strings(payload)
+        assert_zero_raw_guest_strings(payload, allowed_heuristics=self.allowed_heuristics)
 
     def sanitize(self, window: dict[str, Any]) -> SanitizedAuditContext:
         """Validate against TelemetryWindow schema, drop envelope, quantize, and scan."""
@@ -478,8 +570,8 @@ class AntiJPDHSanitizer:
         out: dict[str, Any] = {
             "enforcement_band": str(raw_verdict.get("enforcement_band", "unspecified")),
             "tier2_escalated": bool(raw_verdict.get("tier2_escalated", False)),
-            "barred_patterns": list(raw_verdict.get("barred_patterns", [])),
-            "triggered_heuristics": list(raw_verdict.get("triggered_heuristics", [])),
+            "barred_patterns": tuple(raw_verdict.get("barred_patterns", ())),
+            "triggered_heuristics": tuple(raw_verdict.get("triggered_heuristics", ())),
         }
         for key in (
             "trust_prior_t0",

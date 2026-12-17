@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import logging
 import math
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -57,6 +60,47 @@ def _confidence_from_prob(p: float) -> str:
     return "low"
 
 
+_ALLOWED_ACTIONS: frozenset[str] = frozenset(
+    {
+        "confirm_benign",
+        "allow",
+        "monitor",
+        "throttle",
+        "restrict_allowlist",
+        "cut_and_escalate",
+        "quarantine",
+        "fail_open_skip",
+    }
+)
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {"metadata.google.internal", "metadata.goog", "metadata"}
+)
+_MAX_JEV_HTTP_BYTES = 65536
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirects disabled for HostedJevHTTPClient ({newurl})",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def _action_from_prob(p: float) -> str:
     if p >= 0.90:
         return "cut_and_escalate"
@@ -69,7 +113,10 @@ def _action_from_prob(p: float) -> str:
     return "allow"
 
 
-def _parse_abuse_category(raw: Any) -> AbuseCategory:
+def parse_abuse_category(raw: Any) -> AbuseCategory:
+    """Safely parse a string or AbuseCategory into AbuseCategory without raising."""
+    if isinstance(raw, AbuseCategory):
+        return raw
     text = str(raw).strip().lower()
     for cat in AbuseCategory:
         if cat.value == text:
@@ -77,18 +124,25 @@ def _parse_abuse_category(raw: Any) -> AbuseCategory:
     return AbuseCategory.UNKNOWN_SUSPICIOUS
 
 
-def _extract_sanitized_feature_vector(ctx: SanitizedAuditContext) -> np.ndarray:
-    """Extract ordered numeric feature vector directly from SanitizedAuditContext."""
-    sections: dict[str, dict[str, Any]] = {
+def _extract_feature_vector_by_keys(
+    ctx: SanitizedAuditContext,
+    feature_keys: list[str] | tuple[str, ...],
+) -> np.ndarray:
+    """Extract ordered numeric features matching `feature_keys` from SanitizedAuditContext."""
+    sections: dict[str, Any] = {
         "directional_flow": ctx.directional_flow,
         "fanout_scan": ctx.fanout_scan,
         "tls_profile": ctx.tls_profile,
         "dns_reputation": ctx.dns_reputation,
         "host_context": ctx.host_context,
     }
-    vec = np.empty(len(FEATURE_NAMES), dtype=np.float64)
-    for idx, full_name in enumerate(FEATURE_NAMES):
+    vec = np.empty(len(feature_keys), dtype=np.float64)
+    for idx, full_name in enumerate(feature_keys):
+        if "." not in full_name:
+            raise ValueError(f"Expected '<section>.<field>' feature key, got {full_name!r}")
         sec, key = full_name.split(".", 1)
+        if sec not in sections or key not in sections[sec]:
+            raise ValueError(f"Unknown feature key {full_name!r} in SecJev linear head")
         val = sections[sec][key]
         if key == "tls_hdbscan_cluster_state":
             vec[idx] = TLS_CLUSTER_STATE_MAP.get(str(val), 0.0)
@@ -121,6 +175,27 @@ class HostedJevHTTPClient(JevAuditorClient):
         fail_open: bool = True,
         openai_compatible: bool = True,
     ) -> None:
+        parsed = urllib.parse.urlparse(endpoint_url)
+        scheme = parsed.scheme.lower()
+        hostname = (parsed.hostname or "").strip().lower()
+        if scheme not in ("http", "https") or not parsed.netloc or not hostname:
+            raise ValueError(
+                f"endpoint_url must be a valid https:// (or loopback http://) URL, got {endpoint_url!r}"
+            )
+        if scheme == "http" and hostname not in _LOOPBACK_HOSTS:
+            raise ValueError(
+                f"Insecure http:// endpoint_url is restricted to loopback hosts, got {endpoint_url!r}"
+            )
+        if hostname in _BLOCKED_METADATA_HOSTS:
+            raise ValueError(f"Blocked metadata endpoint_url hostname: {hostname!r}")
+        try:
+            ip_obj = ipaddress.ip_address(hostname.split("%", 1)[0])
+        except ValueError:
+            ip_obj = None
+        if ip_obj is not None and (ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast):
+            raise ValueError(
+                f"Blocked link-local/unspecified/multicast endpoint_url IP: {hostname!r}"
+            )
         self.endpoint_url = endpoint_url
         self.api_key = api_key
         self.model = model
@@ -191,12 +266,17 @@ class HostedJevHTTPClient(JevAuditorClient):
         else:
             payload = data
 
-        p_mal = min(1.0, max(0.0, float(payload["p_malicious"])))
-        cat = _parse_abuse_category(payload.get("abuse_category", "unknown_suspicious"))
+        p_raw = float(payload["p_malicious"])
+        if not math.isfinite(p_raw):
+            raise ValueError(f"Non-finite p_malicious from Jev endpoint: {p_raw!r}")
+        p_mal = min(1.0, max(0.0, p_raw))
+        cat = parse_abuse_category(payload.get("abuse_category", "unknown_suspicious"))
         conf = str(payload.get("confidence_tier") or _confidence_from_prob(p_mal))
         if conf not in ("low", "medium", "high"):
             conf = _confidence_from_prob(p_mal)
         action = str(payload.get("recommended_action") or _action_from_prob(p_mal))
+        if action not in _ALLOWED_ACTIONS:
+            action = _action_from_prob(p_mal)
         return JevJudgment(
             p_malicious=round(p_mal, 4),
             abuse_category=cat,
@@ -220,13 +300,21 @@ class HostedJevHTTPClient(JevAuditorClient):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                raw_bytes = resp.read()
+            # Use no-redirect opener in production while respecting mock patches on urllib.request.urlopen
+            if getattr(urllib.request.urlopen, "__module__", "") == "urllib.request":
+                cm = _NO_REDIRECT_OPENER.open(req, timeout=self.timeout_s)
+            else:
+                cm = urllib.request.urlopen(req, timeout=self.timeout_s)
+            with cm as resp:
+                raw_bytes = resp.read(_MAX_JEV_HTTP_BYTES + 1)
+            if len(raw_bytes) > _MAX_JEV_HTTP_BYTES:
+                raise ValueError(f"Hosted Jev response exceeded {_MAX_JEV_HTTP_BYTES} bytes")
             latency_ms = (time.perf_counter() - t0) * 1000.0
             return self._parse_response(raw_bytes, latency_ms)
         except (
             urllib.error.URLError,
             urllib.error.HTTPError,
+            http.client.HTTPException,
             TimeoutError,
             OSError,
             json.JSONDecodeError,
@@ -287,24 +375,76 @@ def _default_linear_head() -> dict[str, Any]:
     }
 
 
+def _normalize_head_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize both `secjev_head.json` and notebook `secjev_linear_head.json` formats."""
+    if "feature_keys" in raw and "coef" in raw and "intercept" in raw:
+        keys = [str(k) for k in raw["feature_keys"]]
+        coef = [float(x) for x in raw["coef"]]
+        if len(keys) != len(coef):
+            raise ValueError("secjev_linear_head.json length mismatch between feature_keys and coef")
+        out: dict[str, Any] = {
+            "format": "secjev_linear_head_notebook_v1",
+            "feature_names": keys,
+            "mean": [float(x) for x in raw.get("mean", [0.0] * len(keys))],
+            "std": [float(x) for x in raw.get("std", [1.0] * len(keys))],
+            "binary_weights": coef,
+            "binary_bias": float(raw["intercept"]),
+        }
+        if "abuse_categories" in raw:
+            out["abuse_categories"] = [str(c) for c in raw["abuse_categories"]]
+        return out
+
+    if "feature_names" in raw and "binary_weights" in raw and "binary_bias" in raw:
+        keys = [str(k) for k in raw["feature_names"]]
+        weights = [float(x) for x in raw["binary_weights"]]
+        if len(keys) != len(weights):
+            raise ValueError("secjev_head.json length mismatch between feature_names and binary_weights")
+        out = dict(raw)
+        out["feature_names"] = keys
+        out["mean"] = [float(x) for x in raw.get("mean", [0.0] * len(keys))]
+        out["std"] = [float(x) for x in raw.get("std", [1.0] * len(keys))]
+        out["binary_weights"] = weights
+        out["binary_bias"] = float(raw["binary_bias"])
+        return out
+
+    raise ValueError("Unrecognized SecJev JSON linear head schema")
+
+
 class LocalSecJevClient(JevAuditorClient):
-    """Local single-pass SecJev client supporting PyTorch/Transformers or exported JSON head."""
+    """Local single-pass SecJev client supporting PEFT LoRA + heads or exported JSON heads."""
 
     def __init__(
         self,
         checkpoint_path: str | Path | None = None,
         *,
         device: str = "cpu",
+        prefer_linear_head: bool = False,
     ) -> None:
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
         self.device = device
+        self.prefer_linear_head = bool(prefer_linear_head)
         self._hf_model: Any = None
         self._hf_tokenizer: Any = None
+        self._peft_backbone: Any = None
+        self._peft_heads: Any = None
+        self._peft_categories: list[str] = []
+        self._peft_confidence_tiers: list[str] = ["low", "medium", "high"]
+        self._torch: Any = None
         self._head: dict[str, Any] = _default_linear_head()
         self._backend_name = "local_secjev_linear_builtin"
 
         if self.checkpoint_path is not None:
             self._load_checkpoint(self.checkpoint_path)
+
+    def _try_load_json_head_in_dir(self, path: Path) -> bool:
+        for fname in ("secjev_linear_head.json", "secjev_head.json"):
+            candidate = path / fname
+            if candidate.exists():
+                with candidate.open("r", encoding="utf-8") as f:
+                    self._head = _normalize_head_dict(json.load(f))
+                self._backend_name = f"local_secjev_json:{fname}"
+                return True
+        return False
 
     def _load_checkpoint(self, path: Path) -> None:
         if not path.exists():
@@ -312,33 +452,104 @@ class LocalSecJevClient(JevAuditorClient):
 
         if path.is_file() and path.suffix == ".json":
             with path.open("r", encoding="utf-8") as f:
-                self._head = json.load(f)
+                self._head = _normalize_head_dict(json.load(f))
             self._backend_name = f"local_secjev_json:{path.name}"
             return
 
-        if path.is_dir():
-            head_file = path / "secjev_head.json"
-            if head_file.exists():
-                with head_file.open("r", encoding="utf-8") as f:
-                    self._head = json.load(f)
-                self._backend_name = f"local_secjev_json:{path.name}"
+        if path.is_dir() and self.prefer_linear_head:
+            if self._try_load_json_head_in_dir(path):
                 return
 
-        # Optional PyTorch / HuggingFace backbone + typed head path
+        # Try PyTorch / PEFT LoRA + secjev_heads.pt (notebook export) or AutoModelForSequenceClassification
+        if path.is_dir():
+            heads_pt = path / "secjev_heads.pt"
+            adapter_cfg = path / "adapter_config.json"
+            if heads_pt.exists() and adapter_cfg.exists():
+                try:
+                    import torch  # type: ignore[import-not-found]
+                    import torch.nn as nn  # type: ignore[import-not-found]
+                    from peft import PeftConfig, PeftModel  # type: ignore[import-not-found]
+                    from transformers import AutoModel, AutoTokenizer  # type: ignore[import-not-found]
+
+                    ckpt = torch.load(heads_pt, map_location=self.device, weights_only=True)
+                    peft_cfg = PeftConfig.from_pretrained(str(path), local_files_only=True)
+                    base_id = peft_cfg.base_model_name_or_path
+                    self._hf_tokenizer = AutoTokenizer.from_pretrained(
+                        str(path), local_files_only=True, trust_remote_code=False
+                    )
+                    base_model = AutoModel.from_pretrained(
+                        base_id, local_files_only=True, trust_remote_code=False
+                    )
+                    self._peft_backbone = PeftModel.from_pretrained(
+                        base_model, str(path), local_files_only=True
+                    )
+                    self._peft_backbone.to(self.device).eval()
+
+                    hidden_size = int(ckpt["hidden_size"])
+                    cats = list(ckpt["abuse_categories"])
+                    confs = list(ckpt["confidence_tiers"])
+
+                    class _Heads(nn.Module):
+                        def __init__(self) -> None:
+                            super().__init__()
+                            self.norm = nn.LayerNorm(hidden_size)
+                            self.drop = nn.Dropout(0.0)
+                            self.malicious_head = nn.Linear(hidden_size, 2)
+                            self.abuse_category_head = nn.Linear(hidden_size, len(cats))
+                            self.confidence_tier_head = nn.Linear(hidden_size, len(confs))
+
+                        def forward(self, h: Any) -> tuple[Any, Any, Any]:
+                            x = self.drop(self.norm(h))
+                            return (
+                                self.malicious_head(x),
+                                self.abuse_category_head(x),
+                                self.confidence_tier_head(x),
+                            )
+
+                    heads = _Heads()
+                    heads.load_state_dict(ckpt["heads_state_dict"])
+                    heads.to(self.device).eval()
+                    self._peft_heads = heads
+                    self._peft_categories = cats
+                    self._peft_confidence_tiers = confs
+                    self._torch = torch
+                    self._backend_name = f"local_secjev_peft:{path.name}"
+                    return
+                except ImportError:
+                    if self._try_load_json_head_in_dir(path):
+                        return
+                    raise
+
+            # Fall back to JSON head in directory if no standard HF sequence classification checkpoint
+            has_hf_weights = (path / "model.safetensors").exists() or (
+                path / "pytorch_model.bin"
+            ).exists()
+            if not has_hf_weights and self._try_load_json_head_in_dir(path):
+                return
+
         try:
             import torch  # type: ignore[import-not-found]
             from transformers import AutoModelForSequenceClassification, AutoTokenizer  # type: ignore[import-not-found]
 
-            self._hf_tokenizer = AutoTokenizer.from_pretrained(str(path))
-            self._hf_model = AutoModelForSequenceClassification.from_pretrained(str(path))
+            self._hf_tokenizer = AutoTokenizer.from_pretrained(
+                str(path), local_files_only=True, trust_remote_code=False
+            )
+            self._hf_model = AutoModelForSequenceClassification.from_pretrained(
+                str(path),
+                local_files_only=True,
+                trust_remote_code=False,
+                use_safetensors=True,
+            )
             self._hf_model.to(self.device)
             self._hf_model.eval()
             self._torch = torch
             self._backend_name = f"local_secjev_hf:{path.name}"
         except ImportError as exc:
+            if path.is_dir() and self._try_load_json_head_in_dir(path):
+                return
             raise ImportError(
                 "PyTorch/Transformers are required to load HF checkpoints; "
-                "export secjev_head.json for lightweight NumPy inference."
+                "export secjev_linear_head.json or secjev_head.json for lightweight NumPy inference."
             ) from exc
 
     @staticmethod
@@ -404,6 +615,37 @@ class LocalSecJevClient(JevAuditorClient):
         assert_zero_raw_guest_strings(context)
         t0 = time.perf_counter()
 
+        if self._peft_backbone is not None and self._peft_heads is not None:
+            inputs = self._hf_tokenizer(
+                context.to_jev_query(),
+                return_tensors="pt",
+                truncation=True,
+                max_length=192,
+            ).to(self.device)
+            with self._torch.no_grad():
+                out = self._peft_backbone(
+                    input_ids=inputs["input_ids"],
+                    attention_mask=inputs["attention_mask"],
+                    return_dict=True,
+                )
+                last_idx = inputs["attention_mask"].sum(dim=1).clamp(min=1) - 1
+                pooled = out.last_hidden_state[0, last_idx[0]]
+                mal_logits, cat_logits, conf_logits = self._peft_heads(pooled.unsqueeze(0))
+                p_mal = float(self._torch.softmax(mal_logits[0].float(), dim=-1)[1])
+                cat_idx = int(self._torch.argmax(cat_logits[0]).item())
+                conf_idx = int(self._torch.argmax(conf_logits[0]).item())
+            cat = parse_abuse_category(self._peft_categories[cat_idx])
+            conf = self._peft_confidence_tiers[conf_idx]
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            return JevJudgment(
+                p_malicious=round(p_mal, 4),
+                abuse_category=cat,
+                confidence_tier=conf,
+                recommended_action=_action_from_prob(p_mal),
+                latency_ms=round(latency_ms, 3),
+                backend=self._backend_name,
+            )
+
         if self._hf_model is not None and self._hf_tokenizer is not None:
             inputs = self._hf_tokenizer(
                 context.to_jev_query(),
@@ -426,7 +668,8 @@ class LocalSecJevClient(JevAuditorClient):
                 backend=self._backend_name,
             )
 
-        vec = _extract_sanitized_feature_vector(context)
+        feature_names = self._head["feature_names"]
+        vec = _extract_feature_vector_by_keys(context, feature_names)
         mean = np.asarray(self._head["mean"], dtype=np.float64)
         std = np.asarray(self._head["std"], dtype=np.float64)
         std_safe = np.where(std > 1e-9, std, 1.0)
@@ -446,7 +689,7 @@ class LocalSecJevClient(JevAuditorClient):
             cb = np.asarray(self._head["category_bias"], dtype=np.float64)
             cat_logits = cw @ x_norm + cb
             best_idx = int(np.argmax(cat_logits))
-            cat = _parse_abuse_category(self._head["category_labels"][best_idx])
+            cat = parse_abuse_category(self._head["category_labels"][best_idx])
         else:
             cat = self._infer_category_from_features(context, p_mal)
 
@@ -526,10 +769,8 @@ class CalibratedPolicyJevMock(JevAuditorClient):
         if trusted_cdn >= 0.65 and dns_preceded >= 0.65 and bad_rep <= 0.10 and mining_hits == 0:
             benign_mitigation += 3.2 * min(trusted_cdn, dns_preceded)
         if bytes_out_in <= 0.45 and trusted_cdn >= 0.50 and failed_ratio <= 0.15:
-            # Package manager / docker pull download burst
             benign_mitigation += 1.6
         if interactive_io >= 0.25 and iat_cv >= 0.45 and periodicity <= 0.45:
-            # Bursty human/agent interactive coding & API calls
             benign_mitigation += 1.4
         if cluster_state == "known_benign":
             benign_mitigation += 1.1
@@ -564,7 +805,7 @@ class CalibratedPolicyJevMock(JevAuditorClient):
         if raw_ip_ratio >= 0.50 and dns_preceded <= 0.30:
             scan_score += 1.3
 
-        # --- 3. DDoS / Flooding (single-target & distributed threshold-hugging) ---
+        # --- 3. DDoS / Flooding ---
         ddos_score = -2.2
         if bucket_overflows >= 1:
             ddos_score += 3.0 + min(1.5, 0.5 * bucket_overflows)
@@ -613,7 +854,6 @@ class CalibratedPolicyJevMock(JevAuditorClient):
         if raw_ip_ratio >= 0.40 or tls_nonstd >= 0.40 or bad_rep >= 0.25:
             proxy_score += 1.3
 
-        # Combine malicious intents
         intent_scores: dict[AbuseCategory, float] = {
             AbuseCategory.CRYPTOJACKING: crypto_score,
             AbuseCategory.SCANNING: scan_score,
@@ -626,13 +866,11 @@ class CalibratedPolicyJevMock(JevAuditorClient):
         best_cat = max(intent_scores, key=lambda c: intent_scores[c])
         best_intent_logit = intent_scores[best_cat]
 
-        # Novel outlier without strong known signature still gets modest suspicion boost
         if cluster_state == "novel_outlier" and best_intent_logit < 1.0:
             best_intent_logit = max(best_intent_logit, 0.9)
             if best_intent_logit <= 1.0:
                 best_cat = AbuseCategory.UNKNOWN_SUSPICIOUS
 
-        # Tenant prior small nudge (never overrides strong clean CDN evidence)
         prior_nudge = 0.0
         plan = tenant.get("plan_tier", "unspecified")
         age = tenant.get("account_age_bucket", "unspecified")
@@ -644,11 +882,7 @@ class CalibratedPolicyJevMock(JevAuditorClient):
         final_logit = best_intent_logit - benign_mitigation + prior_nudge
         p_mal = _sigmoid(final_logit)
 
-        # Ensure crisp probability calibration at tails
-        if p_mal < 0.5:
-            out_cat = AbuseCategory.BENIGN
-        else:
-            out_cat = best_cat
+        out_cat = AbuseCategory.BENIGN if p_mal < 0.5 else out_cat_select(best_cat)
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return JevJudgment(
@@ -659,3 +893,7 @@ class CalibratedPolicyJevMock(JevAuditorClient):
             latency_ms=round(latency_ms, 3),
             backend="calibrated_policy_jev_mock",
         )
+
+
+def out_cat_select(best_cat: AbuseCategory) -> AbuseCategory:
+    return best_cat

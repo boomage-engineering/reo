@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -49,8 +50,8 @@ def _allocate_integer_quotas(
 ) -> dict[AuditStratum, int]:
     """Allocate up to `total` slots proportionally to `weights`, capped by `capacities`.
 
-    Uses largest-remainder rounding and iterative water-filling redistribution so
-    unused quota from under-populated strata flows proportionally to remaining strata.
+    Uses water-filling redistribution when strata hit capacity before applying
+    largest-remainder rounding on uncapped strata.
     """
     if total <= 0:
         return {s: 0 for s in weights}
@@ -65,33 +66,31 @@ def _allocate_integer_quotas(
 
         weight_sum = sum(weights[s] for s in active)
         raw = {s: remaining * (weights[s] / weight_sum) for s in active}
-        step_alloc = {
-            s: min(int(raw[s]), capacities[s] - allocated[s])
-            for s in active
-        }
-        assigned_now = sum(step_alloc.values())
-        leftover = remaining - assigned_now
 
+        # Cap any stratum whose ideal allocation meets or exceeds remaining capacity first
+        capped_now = [s for s in active if raw[s] >= (capacities[s] - allocated[s])]
+        if capped_now:
+            for s in capped_now:
+                delta = capacities[s] - allocated[s]
+                allocated[s] += delta
+                remaining -= delta
+            continue
+
+        # No stratum was capped: assign floors + distribute leftover via largest remainder
+        step_alloc = {s: int(raw[s]) for s in active}
+        leftover = remaining - sum(step_alloc.values())
         if leftover > 0:
-            # Distribute leftover 1-by-1 by largest fractional remainder among strata with spare cap
             by_rem = sorted(
                 active,
-                key=lambda s: (raw[s] - int(raw[s]), weights[s]),
+                key=lambda s: (raw[s] - step_alloc[s], weights[s]),
                 reverse=True,
             )
-            for s in by_rem:
-                if leftover == 0:
-                    break
-                if allocated[s] + step_alloc[s] < capacities[s]:
-                    step_alloc[s] += 1
-                    leftover -= 1
+            for s in by_rem[:leftover]:
+                step_alloc[s] += 1
 
-        progressed = sum(step_alloc.values())
-        if progressed == 0:
-            break
         for s, delta in step_alloc.items():
             allocated[s] += delta
-        remaining -= progressed
+        remaining = 0
 
     return allocated
 
@@ -135,8 +134,11 @@ class StratifiedAuditSampler:
         if tier2_escalated or cluster_state == "novel_outlier":
             return AuditStratum.TIER2_NOVEL_CLUSTER
 
-        if "trust_ema_tt" in verdict and verdict["trust_ema_tt"] is not None:
-            trust_t = float(verdict["trust_ema_tt"])
+        raw_trust = verdict.get("trust_ema_tt")
+        if raw_trust is not None:
+            trust_t = float(raw_trust)
+            if not math.isfinite(trust_t):
+                raise ValueError(f"Non-finite trust_ema_tt: {raw_trust!r}")
         else:
             band = verdict.get("enforcement_band", "full_egress")
             trust_t = _BAND_TRUST_FALLBACK.get(str(band), 0.85)
@@ -145,10 +147,12 @@ class StratifiedAuditSampler:
             return AuditStratum.RESTRICTED_OR_CUT
 
         margin = verdict.get("min_heuristic_margin")
-        is_small_positive_margin = (
-            margin is not None and 0.0 < float(margin) <= self.near_threshold_margin
+        is_small_nonneg_margin = (
+            margin is not None
+            and math.isfinite(float(margin))
+            and 0.0 <= float(margin) <= self.near_threshold_margin
         )
-        if trust_t <= 0.7 or is_small_positive_margin:
+        if trust_t <= 0.7 or is_small_nonneg_margin:
             return AuditStratum.MID_BAND_NEAR_THRESHOLD
 
         return AuditStratum.HIGH_TRUST_ALLOWED
