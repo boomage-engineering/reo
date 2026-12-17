@@ -39,6 +39,7 @@ from reo.dns_proxy import (
     parse_dns_response,
     shannon_entropy,
 )
+from reo.dns_proxy.correlator import _clamp01
 from reo.schema import TELEMETRY_WINDOW_SCHEMA, validate_window, vm_id_to_u32
 
 
@@ -611,3 +612,36 @@ def test_correlator_cname_forgery_and_unsolicited_answer_rejection() -> None:
     )
     assert correlator.record_dns_response("vm-forge", unsolicited_pkt, t0) is None
     assert correlator.check_connection("vm-forge", "198.51.100.201", t0 + 1_000_000).is_dns_preceded is False
+
+
+def test_correlator_vm_stats_bounded_lru_clear_vm_and_nan_clamp() -> None:
+    """VULN-036: Bound _vm_stats with LRU, support clear_vm(), and reject NaN/Inf in _clamp01."""
+    assert _clamp01(float("nan")) == 0.0
+    assert _clamp01(float("inf")) == 0.0
+    assert _clamp01(float("-inf")) == 0.0
+    assert _clamp01(0.42) == pytest.approx(0.42)
+
+    correlator = DNSIPCorrelator(max_vms=3)
+    t0 = 1_000_000_000
+    pkt = build_dns_response("pypi.org", QTYPE_A, ["151.101.0.223"], ttl=60)
+
+    for vm_id in ("vm-1", "vm-2", "vm-3"):
+        correlator.record_dns_response(vm_id, pkt, t0)
+
+    # Touch vm-1 so vm-2 becomes LRU
+    correlator.check_connection("vm-1", "151.101.0.223", t0 + 1_000)
+    # Adding vm-4 evicts vm-2's stats, keeping _vm_stats bounded at max_vms=3
+    correlator.record_dns_response("vm-4", pkt, t0 + 2_000)
+    assert len(correlator._vm_stats) == 3
+    assert "vm-2" not in correlator._vm_stats
+    assert "vm-1" in correlator._vm_stats
+
+    # window_summary with NaN duration stays finite
+    summary_nan = correlator.window_summary("vm-1", window_duration_s=float("nan"))
+    assert summary_nan["dns_query_rate"] > 0.0
+
+    # clear_vm() purges both stats and cached DNS entries for that VM only
+    correlator.clear_vm("vm-1")
+    assert "vm-1" not in correlator._vm_stats
+    assert correlator.cache_size("vm-1") == 0
+    assert correlator.cache_size("vm-3") == 1

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import math
 import socket
 import struct
 import time
@@ -30,6 +31,7 @@ from reo.dns_proxy.wire import (
 
 DEFAULT_MAX_DNS_ENTRIES = 65_536       # Matches REO_MAX_DNS_IPS in bpf/reo_common.h
 DEFAULT_MAX_ENTRIES_PER_VM = 4_096
+DEFAULT_MAX_VMS = 65_536
 DEFAULT_MAX_TTL_SECONDS = 3_600        # Cap attacker-supplied TTLs (1h default; configurable)
 _U64_MAX = 0xFFFFFFFFFFFFFFFF
 
@@ -251,6 +253,8 @@ def _domain_matches(host: str, suffix: str) -> bool:
 
 
 def _clamp01(val: float) -> float:
+    if not math.isfinite(val):
+        return 0.0
     if val < 0.0:
         return 0.0
     if val > 1.0:
@@ -266,6 +270,7 @@ class DNSIPCorrelator:
         *,
         max_entries: int = DEFAULT_MAX_DNS_ENTRIES,
         max_entries_per_vm: int = DEFAULT_MAX_ENTRIES_PER_VM,
+        max_vms: int = DEFAULT_MAX_VMS,
         max_ttl_s: int = DEFAULT_MAX_TTL_SECONDS,
         trusted_asns: Iterable[int] = DEFAULT_TRUSTED_ASNS,
         low_rep_asns: Iterable[int] = DEFAULT_LOW_REP_ASNS,
@@ -281,11 +286,14 @@ class DNSIPCorrelator:
             raise ValueError(f"max_entries must be > 0, got {max_entries}")
         if max_entries_per_vm <= 0:
             raise ValueError(f"max_entries_per_vm must be > 0, got {max_entries_per_vm}")
+        if max_vms <= 0:
+            raise ValueError(f"max_vms must be > 0, got {max_vms}")
         if max_ttl_s < 0:
             raise ValueError(f"max_ttl_s must be >= 0, got {max_ttl_s}")
 
         self.max_entries = int(max_entries)
         self.max_entries_per_vm = int(max_entries_per_vm)
+        self.max_vms = int(max_vms)
         self.max_ttl_s = int(max_ttl_s)
         self._on_bpf_update = on_bpf_update
 
@@ -293,8 +301,8 @@ class DNSIPCorrelator:
         self._vm_caches: dict[str, OrderedDict[str, ResolvedEntry]] = {}
         # Global LRU index for enforcing overall REO_MAX_DNS_IPS capacity
         self._global_lru: OrderedDict[tuple[str, str], None] = OrderedDict()
-        # Per-VM telemetry counters
-        self._vm_stats: dict[str, _VMTelemetryStats] = {}
+        # Bounded per-VM telemetry counters (prevents unbounded growth under VM churn)
+        self._vm_stats: OrderedDict[str, _VMTelemetryStats] = OrderedDict()
 
         # Offline ASN & domain reputation tables
         self._asn_tiers: dict[int, ASNReputationTier] = {}
@@ -402,9 +410,13 @@ class DNSIPCorrelator:
 
     def _get_stats(self, vm_id: str) -> _VMTelemetryStats:
         stats = self._vm_stats.get(vm_id)
-        if stats is None:
-            stats = _VMTelemetryStats()
-            self._vm_stats[vm_id] = stats
+        if stats is not None:
+            self._vm_stats.move_to_end(vm_id)
+            return stats
+        while len(self._vm_stats) >= self.max_vms:
+            self._vm_stats.popitem(last=False)
+        stats = _VMTelemetryStats()
+        self._vm_stats[vm_id] = stats
         return stats
 
     def _delete_cache_key(self, vm_id: str, norm_ip: str) -> None:
@@ -622,7 +634,9 @@ class DNSIPCorrelator:
         reset: bool = False,
     ) -> dict[str, int | float]:
         """Return strictly numeric ``dns_reputation`` metrics (zero raw domains or IPs)."""
-        dur_s = max(1e-3, float(window_duration_s))
+        dur_s = float(window_duration_s)
+        if not math.isfinite(dur_s) or dur_s < 1e-3:
+            dur_s = 1e-3
         stats = self._vm_stats.get(vm_id)
         if stats is None:
             return {
@@ -681,6 +695,14 @@ class DNSIPCorrelator:
             stats.trusted_asn_conns = 0
             stats.low_rep_conns = 0
             stats.mining_pool_hits = 0
+
+    def clear_vm(self, vm_id: str) -> None:
+        """Evict all cached DNS entries and telemetry stats for ``vm_id``."""
+        self._vm_stats.pop(vm_id, None)
+        vm_cache = self._vm_caches.pop(vm_id, None)
+        if vm_cache is not None:
+            for norm_ip in vm_cache:
+                self._global_lru.pop((vm_id, norm_ip), None)
 
     def evict_expired(self, now_ns: int | None = None) -> int:
         """Purge expired entries across all VM caches and return count evicted."""
